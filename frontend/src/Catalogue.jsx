@@ -56,6 +56,7 @@ export default function Catalogue({role,canStock=true,liveRevision=0,mode="local
   const categoryForm=form&&["category","editCategory"].includes(form.kind);
   const itemForm=form&&["new","edit","variant"].includes(form.kind);
   const stockForm=form?.kind==="stock";
+  const creating=!!form&&(["category","new","variant"].includes(form.kind)||stockForm&&["opening","receipt"].includes(fields.stockKind)||form.kind==="preferences"&&data.preferences.version===0);
   const supplierRelevant=stockForm&&["opening","receipt"].includes(fields.stockKind);
   useEffect(()=>{if(!supplierRelevant)return;const c=new AbortController();setSupplierError("");setSupplierLoading(true);
     api("/api/procurement/supplier-options",{signal:c.signal}).then(r=>{if(!c.signal.aborted)setSuppliers(r.suppliers||[]);}).catch(e=>{if(!c.signal.aborted)setSupplierError(e.message);}).finally(()=>{if(!c.signal.aborted)setSupplierLoading(false);});return()=>c.abort();
@@ -63,12 +64,11 @@ export default function Catalogue({role,canStock=true,liveRevision=0,mode="local
   const heading=form?.kind==="stock"?{opening:"Set opening stock",receipt:"Restock",adjustment:"Correct stock count",reconcile:"Verify existing stock",metadata:"Correct stock details"}[fields.stockKind]:form?.kind==="remove"?(form.deleted?"Delete ":"Restore ")+form.type:form?titles[form.kind]:"";
   async function save(e){
     e.preventDefault();if(busy||!form)return;setError("");setNotice("");
-    const automaticReason=form.kind==="new"?"New product":form.kind==="variant"?"New variant":stockForm&&fields.stockKind==="receipt"?"Restock":stockForm&&fields.stockKind==="opening"?"Opening count":null;
-    const reason=(fields.reason||"").trim()||automaticReason||"";
-    if(reason.length<3){setError("Enter a reason of at least 3 characters.");return;}
+    const reason=(fields.reason||"").trim();
+    if(!creating&&reason.length<3){setError("Enter a reason of at least 3 characters.");return;}
     setBusy(true);
     try{
-      let path,method="POST",body={reason},nextTab=tab,success=mode==="cloud"?"Saved to your cloud database.":mode.startsWith("saas")?"Saved to your pharmacy database.":mode==="shared"?"Saved to shared database.":"Saved to this device.";
+      let path,method="POST",body=creating?{}:{reason},nextTab=tab,success=mode==="cloud"?"Saved to your cloud database.":mode.startsWith("saas")?"Saved to your pharmacy database.":mode==="shared"?"Saved to shared database.":"Saved to this device.";
       if(categoryForm){
         path="/api/catalogue/categories";Object.assign(body,{name:fields.name});nextTab="categories";
         if(form.kind==="editCategory"){path+="/"+form.item.id;method="PUT";Object.assign(body,{archived:Number(fields.archived),version:form.item.version});}
@@ -172,7 +172,7 @@ export default function Catalogue({role,canStock=true,liveRevision=0,mode="local
           <label className="field"><span>Low-stock threshold (units)</span><input type="number" {...field("lowStockThreshold")} min={0} max={1000000} step={1} required/></label>
           {form.kind==="edit"&&<label className="field"><span>Item status</span><Select {...field("archived")}><option value="0">Active</option><option value="1">Archived</option></Select></label>}
         </div>{form.kind==="edit"&&<p className="muted catalogue-shared">Product name and category apply to all variants; pricing and threshold apply only to this item.</p>}</>:null}
-        <label className="field catalogue-reason"><span>{["new","variant"].includes(form.kind)||stockForm&&["receipt","opening"].includes(fields.stockKind)?"Note (optional)":"Reason for change"}</span><textarea {...field("reason")} required={!(["new","variant"].includes(form.kind)||stockForm&&["receipt","opening"].includes(fields.stockKind))} minLength={3} maxLength={500} rows={2} placeholder="Explain the reason for this change."/></label>
+        {!creating&&<label className="field catalogue-reason"><span>Reason for change</span><textarea {...field("reason")} required minLength={3} maxLength={500} rows={2} placeholder="Explain the reason for this change."/></label>}
         {(["new","variant"].includes(form.kind)||stockForm)&&<p className="muted">Your signed-in name and the current date and time are recorded automatically.</p>}
         <button className={"primary-button catalogue-save "+(form.kind==="remove"&&form.deleted?"catalogue-delete-confirm":"")} type="submit" disabled={busy}>{busy?"Saving…":heading}</button>
       </fieldset></form>

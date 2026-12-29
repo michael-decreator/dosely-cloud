@@ -69,8 +69,9 @@ test("catalogue creation, search, duplicate handling, restock, expiry and audit"
  const history=await ok("owner","GET","catalogue/items/"+i.id+"/history");assert.equal(history.lastRestock.after.supplier_name,"Wholesaler A");
  const expiry=await ok("staff","GET","alerts",{}, {kind:"expiry"});assert.ok(expiry.rows.some(r=>r.id===i.id&&r.quantity===10));
  await ok("owner","GET","catalogue/audit");
- const pref=await ok("owner","PUT","catalogue/preferences",{defaultMarkup:"25",reason:"Set markup",version:0});
+ const pref=await ok("owner","PUT","catalogue/preferences",{defaultMarkup:"25",version:0});
  assert.equal(pref.preferences.default_markup_bps,2500);
+ await reject("owner","PUT","catalogue/preferences",{defaultMarkup:"30",version:pref.preferences.version},{},400);
 });
 test("checkout, cash change, historical lines, redacted staff receipt and duplicate retry",async()=>{
  const i=await item("Cash product",4),line=await l(i,2),b=sale([line],{cashReceived:"60"});
@@ -204,7 +205,7 @@ test("HTTP verifies identity, blocks foreign origins, authenticates owner confir
  assert.equal((await http(null,"GET","auth/me")).status,401);
  assert.equal((await http("owner","GET","auth/me",null,"https://bad.invalid")).status,403);
  assert.equal((await http("outside","GET","auth/me")).status,401);
- const body={fullName:"Invited Staff",email,role:"staff",reason:"Add employee",password:pw,verifiedOwnerId:u.owner};
+ const body={fullName:"Invited Staff",email,role:"staff",password:pw,verifiedOwnerId:u.owner};
  assert.equal((await http("staff","POST","employees/invite",body)).status,403);
  assert.equal((await http("owner","POST","employees/invite",{...body,password:"incorrect-password-long"})).status,403);
  const r=await http("owner","POST","employees/invite",body),data=await r.json();assert.equal(r.status,201,JSON.stringify(data));assert.match(data.invitationCode,/^[a-f0-9]{64}$/);
@@ -281,4 +282,98 @@ test("combined fresh install binds exactly one confirmed owner and restore plan 
    await assert.rejects(()=>restoreDb.exec(restore.plan(parsed)),/not empty/);await restoreDb.exec("ROLLBACK");
   }finally{await restoreDb.close();}
  }finally{await staging.close();}
+});
+test("owner profile edits require current password, retain identity and update the pharmacy directory",async()=>{
+ const before=await ok("owner","GET","profile"),opts={verifiedOwnerId:u.owner};
+ assert.equal(before.profile.fullName,"Test owner");
+ const draft={...before.profile,fullName:"Updated Owner",personalPhone:"+233 20 123 4567",pharmacyName:"Updated Pharmacy",pharmacyEmail:"contact@example.invalid",pharmacyPhone:"+233 30 123 4567",pharmacyAddress:"Accra, Ghana",version:before.version,reason:"Update profile records"};
+ for(const role of ["staff","manager","outside"]){await reject(role,"GET","profile");await reject(role,"PUT","profile",draft);}
+ await reject("owner","PUT","profile",{...draft,verifiedOwnerId:u.owner});
+ assert.equal((await req("owner","PUT","profile",{...draft,pharmacyEmail:"invalid"},{},opts)).status,400);
+ assert.equal((await req("owner","PUT","profile",{...draft,reason:undefined},{},opts)).status,400);
+ const pw="test-owner-password-long";
+ const auth={verify:async()=>({id:u.owner,email:"owner@example.invalid",email_confirmed_at:new Date().toISOString()}),reauthenticate:async(e,p,id)=>e==="owner@example.invalid"&&p===pw&&id===u.owner};
+ const handler=createHandler({driver,auth,origin:"https://app.example.invalid",mailConfig:cfg});
+ const put=body=>handler(new Request("https://test.invalid/functions/v1/dosely-api/api/profile",{method:"PUT",headers:{origin:"https://app.example.invalid","Content-Type":"application/json",Authorization:"Bearer verified-token-example-owner"},body:JSON.stringify(body)}));
+ assert.equal((await put({...draft,password:"incorrect-password-long",verifiedOwnerId:u.owner})).status,403);
+ const r=await put({...draft,password:pw,role:"manager",userId:u.staff});const saved=await r.json();assert.equal(r.status,200,JSON.stringify(saved));
+ assert.deepEqual(saved.profile,Object.fromEntries(Object.keys(before.profile).map(k=>[k,draft[k]])));
+ assert.notEqual(saved.version,before.version);
+ assert.equal((await req("owner","PUT","profile",draft,{},opts)).status,409);
+ assert.equal((await ok("owner","GET","profile")).profile.pharmacyEmail,draft.pharmacyEmail);
+ const me=await ok("owner","GET","auth/me"),staff=await ok("staff","GET","auth/me");
+ assert.equal(me.user.id,u.owner);assert.equal(me.user.role,"owner");assert.equal(me.user.email,"owner@example.invalid");
+ assert.equal(me.user.fullName,draft.fullName);assert.equal(me.workspace.id,w);assert.equal(me.workspace.name,draft.pharmacyName);
+ assert.equal(staff.workspace.name,draft.pharmacyName);assert.equal(staff.user.fullName,"Test staff");
+ const row=(await db.query("SELECT p.full_name,p.phone,w.name,w.email,w.phone AS pharmacy_phone,w.address FROM public.profiles p CROSS JOIN public.workspaces w WHERE p.id=$1 AND w.id=$2",[u.owner,w])).rows[0];
+ assert.deepEqual(row,{full_name:draft.fullName,phone:draft.personalPhone,name:draft.pharmacyName,email:draft.pharmacyEmail,pharmacy_phone:draft.pharmacyPhone,address:draft.pharmacyAddress});
+ assert.equal((await db.query("SELECT email FROM auth.users WHERE id=$1",[u.owner])).rows[0].email,"owner@example.invalid");
+ const audit=(await db.query("SELECT * FROM dosely_data.security_events WHERE event_type='profile_updated'")).rows;
+ assert.equal(audit.length,1);assert.ok(JSON.stringify(audit[0]).includes("changedFields"));assert.ok(JSON.stringify(audit[0]).includes(draft.reason));assert.ok(!JSON.stringify(audit[0]).includes(pw));assert.ok(!JSON.stringify(audit[0]).includes(draft.pharmacyEmail));
+ for(const role of ["anon","authenticated","service_role","dosely_backend"]){
+  await db.exec("SET ROLE "+role);
+  try{await assert.rejects(()=>db.query("SELECT dosely_data.update_owner_profile($1::uuid,$2,$3,$4,$5,$6,$7)",[u.staff,"Invalid User","","Other Pharmacy","","",""]),/permission denied|Active owner required/);}
+  finally{await db.exec("RESET ROLE");}
+ }
+});
+test("invitation payload binds as text before jsonb to avoid hosted Postgres.js double encoding",async()=>{
+ const email="hosted-invitation@example.invalid",pw="test-owner-password-long";
+ // Model the hosted driver's serialization of an already encoded JSON string
+ // when PostgreSQL describes its parameter as jsonb. PGlite does not do that.
+ let calls=0;
+ const hostedDriver={transaction:fn=>db.transaction(tx=>fn({query:async(sql,args)=>{
+  if(sql.includes("dosely_data.employee_action(")){
+   calls++;
+   if(sql.includes("$3::jsonb"))args=[...args.slice(0,2),JSON.stringify(args[2])];
+   else assert.match(sql,/\$3::text::jsonb/);
+  }
+  return tx.query(sql,args);
+ }})),onError:e=>{err=e;}};
+ const auth={verify:async()=>({id:u.owner,email:"owner@example.invalid",email_confirmed_at:new Date().toISOString()}),reauthenticate:async(e,p,id)=>p===pw&&id===u.owner};
+ const handler=createHandler({driver:hostedDriver,auth,origin:"https://app.example.invalid",mailConfig:cfg,send:async()=>{throw new Error("provider unavailable");}});
+ const invite=async(password)=>handler(new Request("https://test.invalid/functions/v1/dosely-api/api/employees/invite",{method:"POST",headers:{origin:"https://app.example.invalid","Content-Type":"application/json",Authorization:"Bearer verified-token-example-owner"},body:JSON.stringify({fullName:"Hosted Employee",email,role:"staff",password})}));
+ const wrong=await invite("incorrect-password-long");assert.equal(wrong.status,403);
+ assert.equal(calls,0);
+ const r=await invite(pw),body=await r.json();
+ assert.equal(r.status,201,JSON.stringify(body));assert.equal(calls,1);
+ assert.match(body.invitationCode,/^[a-f0-9]{64}$/);assert.match(body.warning,/email delivery is not confirmed/i);
+ assert.equal(body.snapshot.invitations.find(x=>x.id===body.invitationId).email,email);
+ assert.ok(body.snapshot.activity.some(x=>x.action==="employee_invited"&&x.reason==="New employee invitation"));
+ assert.equal((await req("owner","POST","employees/cancel",{targetId:body.invitationId},{},{verifiedOwnerId:u.owner})).status,400);
+ assert.equal((await req("owner","POST","employees/update",{targetId:m.staff,role:"manager",fullName:"Test staff",status:"active"},{},{verifiedOwnerId:u.owner})).status,400);
+ assert.equal((await invite(pw)).status,409);
+});
+
+test("new catalogue, supplier and customer records have automatic audit reasons; edits must supply a reason",async()=>{
+ const c=(await ok("owner","POST","catalogue/categories",{name:"Reason-free category"})).categories.find(x=>x.name==="Reason-free category");
+ const cp={name:"Renamed category",archived:0,version:c.version};
+ await reject("owner","PUT","catalogue/categories/"+c.id,cp,{},400);
+ await ok("owner","PUT","catalogue/categories/"+c.id,{...cp,reason:"Update category name"});
+ const data=await ok("owner","POST","catalogue/items",{productName:"Reason-free product",categoryId:c.id,cost:"20",markup:"25",pricingMode:"auto",openingQuantity:2,expiryPolicy:"none",lowStockThreshold:1});
+ const i=data.items.find(x=>x.product_name==="Reason-free product");
+ const v=await ok("owner","POST","catalogue/items",{productId:i.product_id,productVersion:i.product_version,variant:"Large",cost:"20",markup:"25",pricingMode:"auto",openingQuantity:0,expiryPolicy:"none",lowStockThreshold:1});
+ assert.ok(v.items.some(x=>x.product_id===i.product_id&&x.variant==="Large"));
+ await ok("manager","POST","catalogue/items/"+i.id+"/stock",{kind:"receipt",quantity:3,version:i.version,unitCost:"20",expiryPolicy:"none"});
+ const updated=await find(i.id);
+ const adj={kind:"adjustment",quantity:1,version:updated.version,batchId:updated.batches[0].id};
+ await reject("owner","POST","catalogue/items/"+i.id+"/stock",adj,{},400);
+ await ok("owner","POST","catalogue/items/"+i.id+"/stock",{...adj,reason:"Physical stock count"});
+ const audit=(await db.query("SELECT action,reason FROM dosely_data.catalogue_audit WHERE workspace_id=$1 AND entity_id=$2",[w,c.id])).rows;
+ assert.ok(audit.some(x=>x.action==="category_created"&&x.reason==="New category"));
+ assert.ok(audit.some(x=>x.action==="category_updated"&&x.reason==="Update category name"));
+ const history=await ok("owner","GET","catalogue/items/"+i.id+"/history");assert.equal(history.lastRestock.reason,"Restock");
+ const sp=(await ok("owner","POST","procurement/suppliers",{name:"Reason-free supplier"})).supplier;
+ const sb={name:"Edited supplier",version:sp.version,archived:0};
+ await reject("owner","PUT","procurement/suppliers/"+sp.id,sb,{},400);
+ await ok("owner","PUT","procurement/suppliers/"+sp.id,{...sb,reason:"Supplier renamed"});
+ const sh=await ok("owner","GET","procurement/suppliers/"+sp.id);
+ assert.ok(sh.events.some(x=>x.action==="created"&&x.reason==="New supplier"));
+ assert.ok(sh.events.some(x=>x.action==="updated"&&x.reason==="Supplier renamed"));
+ const cu=(await ok("owner","POST","operations/customers",{name:"Reason-free customer"})).customer;
+ const cb={name:"Edited customer",version:cu.version,archived:false};
+ await reject("owner","PUT","operations/customers/"+cu.id,cb,{},400);
+ await ok("owner","PUT","operations/customers/"+cu.id,{...cb,reason:"Correct spelling"});
+ const ch=await ok("owner","GET","operations/customers/"+cu.id);
+ assert.ok(ch.events.some(x=>x.action==="Customer registered"&&x.reason==="New customer"));
+ assert.ok(ch.events.some(x=>x.action==="Customer updated"&&x.reason==="Correct spelling"));
 });

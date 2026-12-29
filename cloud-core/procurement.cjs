@@ -41,7 +41,7 @@ async function suppliers(db,auth,q={}){
  return {rows,count,page,pages:Math.max(1,Math.ceil(count/limit)),currency:(await currency(db,w)),totals:{...totals,purchases,paid,balance:purchases-paid,spent}};
 }
 async function saveSupplier(db,auth,body,id=null){
- const w=context(auth),name=txt(body.name,"Supplier name",2,120),phone=txt(body.phone??"","Phone",0,50),email=txt(body.email??"","Email",0,120),address=txt(body.address??"","Address",0,250),notes=txt(body.notes??"","Notes",0,500),reason=txt(body.reason,"Reason",3,500);
+ const w=context(auth),name=txt(body.name,"Supplier name",2,120),phone=txt(body.phone??"","Phone",0,50),email=txt(body.email??"","Email",0,120),address=txt(body.address??"","Address",0,250),notes=txt(body.notes??"","Notes",0,500),reason=id?txt(body.reason,"Reason",3,500):"New supplier";
  if(email&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))fail(400,"Enter a valid email or leave it blank.");
  const archived=id?int(body.archived,0,1,"Status"):0;
  return (await tx(db,async ()=>{

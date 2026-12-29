@@ -32,7 +32,7 @@ async function customers(db,a,q={}){
  return paginate((await db.prepare("SELECT id,code,name,phone,archived,version,created_at FROM business_customers WHERE "+where+" ORDER BY lower(name COLLATE \"C\"),id LIMIT 20 OFFSET ?").all(...args,(page-1)*20)),n,page);
 }
 async function saveCustomer(db,a,body,id=null){
- const w=workspace(a),name=text(body.name,"customer name",1,100),phone=text(body.phone??"","phone",0,32),reason=text(body.reason??"","reason",3,250);
+ const w=workspace(a),name=text(body.name,"customer name",1,100),phone=text(body.phone??"","phone",0,32),reason=id===null?"New customer":text(body.reason??"","reason",3,250);
  if(phone&&!/^[+0-9() .-]{4,32}$/.test(phone))fail(400,"Use a phone number or leave it blank.");
  if(id===null&&(body.archived!==undefined&&body.archived!==false))fail(400,"New customers must be active.");
  return (await tx(db,async ()=>{

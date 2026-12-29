@@ -43,7 +43,8 @@ async function employee(d,a,action,body,verifiedOwnerId){
  if(a.user.role!=="owner")fail(403,"Owner access required.");
  if(action!=="list"&&verifiedOwnerId!==a.user.id)fail(403,"Confirm your current owner password.");
  const p={};let code;
- if(action!=="list")p.reason=text(body.reason,3,500);
+ if(action==="invite")p.reason="New employee invitation";
+ else if(action!=="list")p.reason=text(body.reason,3,500);
  if(["invite","update"].includes(action)){
   p.fullName=text(body.fullName,2,120);
   if(!["manager","staff"].includes(body.role))fail(400,"Choose Manager or Staff.");
@@ -63,8 +64,11 @@ async function employee(d,a,action,body,verifiedOwnerId){
   p.status=body.status;
  }
  let result;
- try{result=(await d.prepare("SELECT dosely_data.employee_action(?::uuid,?,?::jsonb) result").get(a.user.id,action,JSON.stringify(p))).result;}
- catch(e){if(e.code==="P0001"||e.code==="23505")fail(409,"Unable to make that employee change. Refresh the directory; check for an existing invitation or membership.");throw e;}
+ // Bind pre-serialized JSON as TEXT first. Postgres.js otherwise serializes
+ // a jsonb-typed parameter a second time, leaving a JSON string instead of the
+ // object the employee function expects. PGlite alone will not expose that.
+ try{result=(await d.prepare("SELECT dosely_data.employee_action(?::uuid,?,?::text::jsonb) result").get(a.user.id,action,JSON.stringify(p))).result;}
+ catch(e){if(e.code==="P0001"||e.code==="23505")fail(409,"Unable to make that employee change. Refresh the directory; check for an existing invitation or membership.");if(e.code==="22023")fail(400,"The employee details were rejected. Check the employee form; if this persists, contact support.");throw e;}
  const message={list:"Employee directory refreshed.",invite:"Invitation created.",update:"Employee updated.",cancel:"Invitation cancelled."}[action];
  return {snapshot:result.snapshot,refreshedAt:result.snapshot.generatedAt,message,...(code?{invitationCode:code,invitationId:result.invitationId,invitedEmail:p.email}: {})};
 }

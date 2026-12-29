@@ -21,6 +21,7 @@ beforeEach(()=>{
       case "/api/employees":return json({status:"success",snapshot:null,refreshedAt:null});
       case "/api/employees/refresh":return json({status:"success",snapshot,refreshedAt:Date.now(),message:"Employee directory refreshed."});
       case "/api/employees/invite":{
+        expect(data.reason).toBeUndefined();
         snapshot={...snapshot,invitations:[{id:"i",employeeId:"EMP003",fullName:data.fullName,email:data.email,role:data.role,status:"pending",expiresAt:new Date(Date.now()+500000).toISOString()}]};
         return json({status:"success",snapshot,refreshedAt:Date.now(),message:"Invitation created.",invitationCode:code},201);
       }
@@ -52,7 +53,7 @@ test("owner refreshes directory, filters, creates invitation and receives code",
  await u.click(screen.getByRole("button",{name:"Add employee"}));
  await u.type(screen.getByLabelText("Full name"),"New Employee");
  await u.type(screen.getByLabelText("Employee email"),"new@example.test");
- await u.type(screen.getByLabelText("Reason for change"),"New hire");
+ expect(screen.queryByLabelText("Reason for change")).toBeNull();
  await u.type(screen.getByLabelText("Your owner password"),pw);
  await u.click(screen.getByRole("button",{name:"Invite employee",exact:true}));
  await screen.findByRole("heading",{name:"Invitation created"});

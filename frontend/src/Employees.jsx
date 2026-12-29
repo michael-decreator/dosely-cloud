@@ -75,7 +75,7 @@ export default function Employees({ initialTab = "employees" }) {
     const issue = passwordError(password);
     if (issue) { setError(issue); return; }
     const body = { password };
-    if (form.kind !== "refresh") body.reason = String(fields.get("reason") || "").trim();
+    if (["update","cancel"].includes(form.kind)) body.reason = String(fields.get("reason") || "").trim();
     if (form.kind === "invite" || form.kind === "update") {
       body.fullName = String(fields.get("fullName") || "").trim();
       body.role = fields.get("role");
@@ -149,7 +149,7 @@ export default function Employees({ initialTab = "employees" }) {
           <Field label="Role"><Select name="role" defaultValue={form.item?.role || "staff"}><option value="staff">Staff</option><option value="manager">Manager</option></Select></Field>
         </>}
         {form.kind === "update" && <Field label="Account status"><Select name="status" defaultValue={form.item.status}><option value="active">Active</option><option value="suspended">Suspended</option></Select></Field>}
-        {form.kind !== "refresh" && <Field label="Reason for change"><textarea name="reason" required minLength={3} maxLength={500} rows={3} placeholder="Explain why this change is needed."/></Field>}
+        {["update","cancel"].includes(form.kind) && <Field label="Reason for change"><textarea name="reason" required minLength={3} maxLength={500} rows={3} placeholder="Explain why this change is needed."/></Field>}
         <Field label="Your owner password" name="password" type="password" required autoComplete="current-password" />
         <p className="muted">Changes require an internet connection and your current owner password.</p>
         <button type="submit" className="primary-button" disabled={busy}>{busy ? "Working…" : formTitles[form.kind]}</button>

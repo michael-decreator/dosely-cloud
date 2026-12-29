@@ -322,7 +322,7 @@ var require_catalogue = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 		};
 	}
 	async function category(db, auth, body, id = null) {
-		const w = ctx(auth), reason = reasonFor(body), name = clean(body.name, 2, 80, "Category name");
+		const w = ctx(auth), reason = id ? reasonFor(body) : "New category", name = clean(body.name, 2, 80, "Category name");
 		return await transaction(db, async () => {
 			if (!id) {
 				id = randomUUID();
@@ -383,7 +383,7 @@ var require_catalogue = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 		});
 	}
 	async function createItem(db, auth, body) {
-		const w = ctx(auth), reason = reasonFor(body), values = itemValues(body), expiryPolicy = policy(body.expiryPolicy), opening = integer(body.openingQuantity, 0, 1e8, "Opening quantity");
+		const w = ctx(auth), reason = body.productId ? "New variant" : "New product", values = itemValues(body), expiryPolicy = policy(body.expiryPolicy), opening = integer(body.openingQuantity, 0, 1e8, "Opening quantity");
 		return await transaction(db, async () => {
 			let p;
 			if (body.productId) {
@@ -487,14 +487,15 @@ var require_catalogue = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 		};
 	}
 	async function setPreferences(db, auth, body) {
-		const w = ctx(auth, true), reason = reasonFor(body), markup = decimal(body.defaultMarkup, 1e5, "Default markup");
+		const w = ctx(auth, true), markup = decimal(body.defaultMarkup, 1e5, "Default markup");
 		return await transaction(db, async () => {
 			const old = await db.prepare("SELECT * FROM catalogue_preferences WHERE workspace_id=?").get(w);
 			current(old || { version: 0 }, body.version);
+			const reason = old ? reasonFor(body) : "Initial pricing default";
 			if (old?.default_markup_bps === markup) conflict("No changes were made.");
 			await db.prepare(`INSERT INTO catalogue_preferences(workspace_id,default_markup_bps) VALUES(?,?)
           ON CONFLICT(workspace_id) DO UPDATE SET default_markup_bps=excluded.default_markup_bps,version=catalogue_preferences.version+1`).run(w, markup);
-			await writeAudit(db, auth, "settings", w, "default_markup_updated", reason, old, await db.prepare("SELECT * FROM catalogue_preferences WHERE workspace_id=?").get(w));
+			await writeAudit(db, auth, "settings", w, old ? "default_markup_updated" : "default_markup_created", reason, old, await db.prepare("SELECT * FROM catalogue_preferences WHERE workspace_id=?").get(w));
 			return await list(db, auth);
 		});
 	}
@@ -503,7 +504,7 @@ var require_catalogue = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 			"adjustment",
 			"reconcile",
 			"metadata"
-		].includes(body.kind)), reason = reasonFor(body);
+		].includes(body.kind));
 		if (![
 			"opening",
 			"receipt",
@@ -511,6 +512,7 @@ var require_catalogue = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 			"reconcile",
 			"metadata"
 		].includes(body.kind)) bad("Invalid stock operation.");
+		const reason = body.kind === "opening" ? "Opening count" : body.kind === "receipt" ? "Restock" : reasonFor(body);
 		return await transaction(db, async () => {
 			const item = await get(db, "catalogue_items", w, id), p = await get(db, "catalogue_products", w, item.product_id);
 			current(item, body.version);
@@ -967,7 +969,7 @@ var require_operations = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 		return paginate(await db.prepare("SELECT id,code,name,phone,archived,version,created_at FROM business_customers WHERE " + where + " ORDER BY lower(name COLLATE \"C\"),id LIMIT 20 OFFSET ?").all(...args, (page - 1) * 20), n, page);
 	}
 	async function saveCustomer(db, a, body, id = null) {
-		const w = workspace(a), name = text(body.name, "customer name", 1, 100), phone = text(body.phone ?? "", "phone", 0, 32), reason = text(body.reason ?? "", "reason", 3, 250);
+		const w = workspace(a), name = text(body.name, "customer name", 1, 100), phone = text(body.phone ?? "", "phone", 0, 32), reason = id === null ? "New customer" : text(body.reason ?? "", "reason", 3, 250);
 		if (phone && !/^[+0-9() .-]{4,32}$/.test(phone)) fail(400, "Use a phone number or leave it blank.");
 		if (id === null && body.archived !== void 0 && body.archived !== false) fail(400, "New customers must be active.");
 		return await tx(db, async () => {
@@ -1686,7 +1688,7 @@ var require_procurement = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 		};
 	}
 	async function saveSupplier(db, auth, body, id = null) {
-		const w = context(auth), name = txt(body.name, "Supplier name", 2, 120), phone = txt(body.phone ?? "", "Phone", 0, 50), email = txt(body.email ?? "", "Email", 0, 120), address = txt(body.address ?? "", "Address", 0, 250), notes = txt(body.notes ?? "", "Notes", 0, 500), reason = txt(body.reason, "Reason", 3, 500);
+		const w = context(auth), name = txt(body.name, "Supplier name", 2, 120), phone = txt(body.phone ?? "", "Phone", 0, 50), email = txt(body.email ?? "", "Email", 0, 120), address = txt(body.address ?? "", "Address", 0, 250), notes = txt(body.notes ?? "", "Notes", 0, 500), reason = id ? txt(body.reason, "Reason", 3, 500) : "New supplier";
 		if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, "Enter a valid email or leave it blank.");
 		const archived = id ? int(body.archived, 0, 1, "Status") : 0;
 		return await tx(db, async () => {
@@ -2125,7 +2127,8 @@ var require_cloudServices = /* @__PURE__ */ __commonJSMin(((exports, module) => 
 		if (action !== "list" && verifiedOwnerId !== a.user.id) fail(403, "Confirm your current owner password.");
 		const p = {};
 		let code;
-		if (action !== "list") p.reason = text(body.reason, 3, 500);
+		if (action === "invite") p.reason = "New employee invitation";
+		else if (action !== "list") p.reason = text(body.reason, 3, 500);
 		if (["invite", "update"].includes(action)) {
 			p.fullName = text(body.fullName, 2, 120);
 			if (!["manager", "staff"].includes(body.role)) fail(400, "Choose Manager or Staff.");
@@ -2147,9 +2150,10 @@ var require_cloudServices = /* @__PURE__ */ __commonJSMin(((exports, module) => 
 		}
 		let result;
 		try {
-			result = (await d.prepare("SELECT dosely_data.employee_action(?::uuid,?,?::jsonb) result").get(a.user.id, action, JSON.stringify(p))).result;
+			result = (await d.prepare("SELECT dosely_data.employee_action(?::uuid,?,?::text::jsonb) result").get(a.user.id, action, JSON.stringify(p))).result;
 		} catch (e) {
 			if (e.code === "P0001" || e.code === "23505") fail(409, "Unable to make that employee change. Refresh the directory; check for an existing invitation or membership.");
+			if (e.code === "22023") fail(400, "The employee details were rejected. Check the employee form; if this persists, contact support.");
 			throw e;
 		}
 		const message = {
@@ -2526,13 +2530,79 @@ var require_cloudBackup = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 		digest
 	};
 }));
+// cloud-core/profile.cjs
+var require_profile = /* @__PURE__ */ __commonJSMin(((exports, module) => {
+	const { randomUUID, createHash } = __require("node:crypto");
+	const { CatalogueError } = require_catalogue(), { validEmail } = require_emailTransport();
+	const fail = (status, message) => {
+		throw new CatalogueError(status, message);
+	};
+	const version = (p) => createHash("sha256").update(JSON.stringify(p)).digest("hex");
+	async function getProfile(d, a) {
+		if (a.user.role !== "owner") fail(403, "Only the owner can manage pharmacy details.");
+		const u = await d.prepare("SELECT full_name,phone FROM users WHERE id=?").get(a.user.id);
+		const w = await d.prepare("SELECT name,email,phone,address FROM workspaces WHERE id=?").get(a.workspace.id);
+		if (!u || !w) fail(404, "Profile unavailable.");
+		const profile = {
+			fullName: u.full_name,
+			personalPhone: u.phone || "",
+			pharmacyName: w.name,
+			pharmacyEmail: w.email || "",
+			pharmacyPhone: w.phone || "",
+			pharmacyAddress: w.address || ""
+		};
+		return {
+			profile,
+			version: version(profile)
+		};
+	}
+	function validate(body) {
+		const fields = {
+			fullName: [2, 120],
+			personalPhone: [0, 40],
+			pharmacyName: [2, 120],
+			pharmacyEmail: [0, 254],
+			pharmacyPhone: [0, 40],
+			pharmacyAddress: [0, 500]
+		};
+		const out = {};
+		for (const [name, [min, max]] of Object.entries(fields)) {
+			if (typeof body[name] !== "string") fail(400, "Complete the profile form.");
+			const val = body[name].trim();
+			if (val.length < min || val.length > max || /[\x00-\x1f\x7f]/.test(val)) fail(400, "Check the length and format of your profile details.");
+			out[name] = val;
+		}
+		if (out.pharmacyEmail && !validEmail(out.pharmacyEmail)) fail(400, "Enter a valid pharmacy contact email.");
+		for (const name of ["personalPhone", "pharmacyPhone"]) if (out[name] && !/^[+0-9() .-]+$/.test(out[name])) fail(400, "Enter a valid telephone number.");
+		return out;
+	}
+	async function saveProfile(d, a, body, verifiedOwnerId) {
+		if (a.user.role !== "owner" || verifiedOwnerId !== a.user.id) fail(403, "Confirm your current owner password.");
+		const current = await getProfile(d, a);
+		if (body.version !== current.version) fail(409, "Profile changed on another device. Reload and try again.");
+		const next = validate(body), changed = Object.keys(next).filter((k) => next[k] !== current.profile[k]);
+		if (!changed.length) return current;
+		const reason = changed.some((k) => String(current.profile[k] || "").trim() !== "") ? typeof body.reason === "string" ? body.reason.trim() : "" : "Profile contact details added";
+		if (reason.length < 3 || reason.length > 500) fail(400, "Enter a reason for changing existing profile details (3–500 characters).");
+		await d.prepare("SELECT dosely_data.update_owner_profile(?::uuid,?,?,?,?,?,?)").get(a.user.id, next.fullName, next.personalPhone, next.pharmacyName, next.pharmacyEmail, next.pharmacyPhone, next.pharmacyAddress);
+		await d.prepare("INSERT INTO security_events VALUES(?,?,?,?,?,?,?,?,?)").run(randomUUID(), a.workspace.id, a.membershipId, a.user.fullName, a.user.employeeId, "profile_updated", "Owner and pharmacy profile", JSON.stringify({
+			changedFields: changed,
+			reason
+		}), (/* @__PURE__ */ new Date()).toISOString());
+		return getProfile(d, a);
+	}
+	module.exports = {
+		getProfile,
+		saveProfile
+	};
+}));
 // cloud-core/dispatch.cjs
 var require_dispatch = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 	const { randomUUID } = __require("node:crypto");
 	const cat = require_catalogue(), business = require_business(), proc = require_procurement(), ops = require_operations(), sec = require_sharedSecurity(), alerts = require_alerts();
 	const { facade } = require_db();
 	const services = require_cloudServices(), backup = require_cloudBackup();
-	const mail = require_emailTransport();
+	const mail = require_emailTransport(), profile = require_profile();
 	const { CatalogueError } = cat;
 	const fail = (status, message) => {
 		throw new CatalogueError(status, message);
@@ -2611,6 +2681,8 @@ var require_dispatch = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 		if (r.verifiedOwnerId !== a.user.id) fail(403, "Confirm your current owner password.");
 		return { employees: await sec.setAccess(d, a, x, r.body) };
 	});
+	route("GET", "/api/profile", owner, (d, a) => profile.getProfile(d, a));
+	route("PUT", "/api/profile", owner, (d, a, r) => profile.saveProfile(d, a, r.body, r.verifiedOwnerId));
 	route("GET", "/api/auth/me", all, async (d, a) => ({
 		user: a.user,
 		workspace: a.workspace,
@@ -2729,7 +2801,7 @@ var require_http = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 	const fail = (status, message) => {
 		throw new CatalogueError(status, message);
 	};
-	const ownerConfirmation = (method, path) => method === "PUT" && (/^\/api\/shared\/permissions\/[^/]+$/.test(path) || path === "/api/notifications/settings") || method === "POST" && (/^\/api\/employees\/(invite|update|cancel|refresh)$/.test(path) || path === "/api/notifications/send" || path === "/api/backups/download");
+	const ownerConfirmation = (method, path) => method === "PUT" && (/^\/api\/shared\/permissions\/[^/]+$/.test(path) || path === "/api/notifications/settings" || path === "/api/profile") || method === "POST" && (/^\/api\/employees\/(invite|update|cancel|refresh)$/.test(path) || path === "/api/notifications/send" || path === "/api/backups/download");
 	async function parseBody(req) {
 		if (!req.body) return {};
 		if (!/^application\/json(?:\s*;.*)?$/i.test(req.headers.get("content-type") || "")) fail(415, "Expected JSON.");

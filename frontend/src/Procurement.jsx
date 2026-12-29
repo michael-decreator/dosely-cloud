@@ -34,14 +34,15 @@ function PaymentFields({value,change,currency,required=true}){
 }
 const blankPay=()=>({amount:"",method:"Cash",paymentDate:today(),reference:"",notes:"",confirmed:false});
 function SupplierForm({supplier,onSaved,onClose}){
- const [form,setForm]=useState({name:supplier?.name||"",phone:supplier?.phone||"",email:supplier?.email||"",address:supplier?.address||"",notes:supplier?.notes||"",archived:supplier?.archived||0}),[error,setError]=useState(""),[busy,setBusy]=useState(false);
+ const [form,setForm]=useState({name:supplier?.name||"",phone:supplier?.phone||"",email:supplier?.email||"",address:supplier?.address||"",notes:supplier?.notes||"",archived:supplier?.archived||0}),[error,setError]=useState(""),[busy,setBusy]=useState(false),[reason,setReason]=useState("");
  const change=(k,v)=>setForm(f=>({...f,[k]:v}));
- async function save(e){e.preventDefault();if(busy)return;setBusy(true);setError("");try{const d=await send(base+"/suppliers"+(supplier?"/"+supplier.id:""),{...form,reason:supplier?"Supplier details updated":"New supplier",...(supplier?{version:supplier.version}:{})},supplier?"PUT":"POST");onSaved(d.supplier);}catch(e){setError(e.message);}finally{setBusy(false);}}
+ async function save(e){e.preventDefault();if(busy)return;setBusy(true);setError("");try{const d=await send(base+"/suppliers"+(supplier?"/"+supplier.id:""),{...form,...(supplier?{version:supplier.version,reason}:{})},supplier?"PUT":"POST");onSaved(d.supplier);}catch(e){setError(e.message);}finally{setBusy(false);}}
  return <section className="panel biz-panel simple-supplier-form"><div className="biz-panel-title"><h2>{supplier?"Edit supplier":"Add supplier"}</h2><button className="secondary-button" disabled={busy} onClick={onClose}>Cancel</button></div><Notice error={error}/><form className="biz-form" onSubmit={save}><fieldset disabled={busy} className="proc-form-grid">
  <Field name="Supplier name"><input required minLength={2} maxLength={120} value={form.name} onChange={e=>change("name",e.target.value)}/></Field>
  <Field name="Phone (optional)"><input type="tel" maxLength={50} value={form.phone} onChange={e=>change("phone",e.target.value)}/></Field>
  {supplier&&<Field name="Status"><Select value={form.archived} onChange={e=>change("archived",Number(e.target.value))}><option value={0}>Active</option><option value={1}>Archived</option></Select></Field>}
- </fieldset><button className="primary-button" disabled={busy}>{busy?"Saving…":"Save supplier"}</button></form></section>;
+ {supplier&&<Field name="Reason for change"><textarea required minLength={3} maxLength={500} value={reason} onChange={e=>setReason(e.target.value)}/></Field>}
+ </fieldset><button className="primary-button" disabled={busy||!!supplier&&reason.trim().length<3}>{busy?"Saving…":"Save supplier"}</button></form></section>;
 }
 export function Suppliers({navigate,session}){
  const [search,setSearch]=useState(""),[status,setStatus]=useState("active"),[page,setPage]=useState(1),[editing,setEditing]=useState(null),[selected,setSelected]=useState(null),[historyPage,setHistoryPage]=useState(1),[notice,setNotice]=useState(""),[error,setError]=useState(""),[busy,setBusy]=useState(false),[amount,setAmount]=useState(""),[date,setDate]=useState(today),[notes,setNotes]=useState("");

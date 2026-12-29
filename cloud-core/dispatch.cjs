@@ -4,7 +4,7 @@ const cat=require("./catalogue.cjs"), business=require("./business.cjs"), proc=r
  ops=require("./operations.cjs"), sec=require("./sharedSecurity.cjs"), alerts=require("./alerts.cjs");
 const {facade}=require("./db.cjs");
 const services=require("./cloudServices.cjs"), backup=require("./cloudBackup.cjs");
-const mail=require("./emailTransport.cjs");
+const mail=require("./emailTransport.cjs"), profile=require("./profile.cjs");
 const {CatalogueError}=cat;
 const fail=(status,message)=>{throw new CatalogueError(status,message);};
 const management=["owner","manager"], all=[...management,"staff"], owner=["owner"];
@@ -63,6 +63,8 @@ route("PUT","/api/shared/permissions/"+id,owner,async(d,a,r,x)=>{
  if(r.verifiedOwnerId!==a.user.id)fail(403,"Confirm your current owner password.");
  return {employees:await sec.setAccess(d,a,x,r.body)};
 });
+route("GET","/api/profile",owner,(d,a)=>profile.getProfile(d,a));
+route("PUT","/api/profile",owner,(d,a,r)=>profile.saveProfile(d,a,r.body,r.verifiedOwnerId));
 route("GET","/api/auth/me",all,async(d,a)=>({user:a.user,workspace:a.workspace,membershipId:a.membershipId,mode:"cloud",permissions:await sec.access(d,a)}));
 route("GET","/api/cloud-health",all,async()=>({connected:true}));
 route("GET","/api/employees",owner,(d,a,r)=>services.employee(d,a,"list",{},r.verifiedOwnerId));

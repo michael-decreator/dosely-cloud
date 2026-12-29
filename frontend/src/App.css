@@ -146,3 +146,19 @@
 
 /* Recovery controls appear only after successful session verification. */
 [hidden] { display: none !important; }
+
+.profile-settings { display:grid; gap:18px; margin-top:18px; }
+.profile-settings .section-heading { margin-bottom:20px; }
+.profile-settings .section-heading p { overflow-wrap:anywhere; }
+.profile-edit-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px 20px; }
+.profile-wide { grid-column:1/-1; }
+.profile-password { margin-top:18px; max-width:400px; }
+.profile-email-form { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px 20px; }
+.profile-email-form .profile-actions { grid-column:1/-1; }
+.profile-actions { display:flex; gap:10px; justify-content:flex-end; flex-wrap:wrap; margin-top:20px; }
+.profile-actions .primary-button { width:auto; min-width:140px; }
+@media(max-width:620px){
+ .profile-edit-grid,.profile-email-form { grid-template-columns:1fr; }
+ .profile-actions { justify-content:stretch; }
+ .profile-actions button { flex:1; }
+}

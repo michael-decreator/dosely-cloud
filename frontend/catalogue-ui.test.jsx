@@ -21,6 +21,7 @@ beforeEach(()=>{
  if(url==="/api/cloud-health")return json({status:"unavailable"},503);
  if(url==="/api/procurement/supplier-options")return json({suppliers:[{id:"sp1",name:"Wholesale pharmacy"}]});
  if(url==="/api/catalogue")return json(data);
+ if(url==="/api/catalogue/categories"&&body.name){data={...data,categories:[...data.categories,{...cat,id:"cat2",name:body.name}]};return json(data,201);}
  if(url.endsWith("/history"))return json(history);
  if(url==="/api/catalogue/pick-items")return json({items:[{...item,available:47,sellable:40,expired:5,unverified:2}]});
  if(url==="/api/catalogue/pick-plan/i1")return json({can_fulfil:body.quantity<=40,requested:body.quantity,sellable:40,expired:5,unverified:2,picks:body.quantity<=40?[{id:"b1",lot_number:"A-OLD",expiry_date:"2090-06-30",quantity:Math.min(body.quantity,10),shelf_location:"A1"},...(body.quantity>10?[{id:"b2",lot_number:"B-NEW",expiry_date:"2091-01-01",quantity:body.quantity-10}]:[])]:[],message:"Insufficient verified, unexpired stock."});
@@ -59,19 +60,20 @@ test("first product: prominent quantity and expiry, owner markup, whole-cedi pri
  await u.click(editor().getByRole("button",{name:"Add product"}));
  await screen.findByRole("heading",{name:"Product information"});await screen.findByText("Test Owner · EMP001");
  const body=calls.find(c=>c.url==="/api/catalogue/items").body;
- expect(body.openingQuantity).toBe(10);expect(body.expiryDate).toBe("2090-06-30");expect(body.lotNumber).toBeUndefined();expect(body.sku).toBeUndefined();
+ expect(body.reason).toBeUndefined();expect(body.openingQuantity).toBe(10);expect(body.expiryDate).toBe("2090-06-30");expect(body.lotNumber).toBeUndefined();expect(body.sku).toBeUndefined();
 });
 test("product list has no row actions, product detail has restock and activity history",async()=>{
  const u=userEvent.setup();await open(u);await screen.findByText("DS-FIRST");
  expect(screen.queryByRole("button",{name:"Restock"})).toBeNull();expect(screen.queryByRole("button",{name:"Batches & expiry"})).toBeNull();
  await detail(u);await screen.findByText("Test Owner · EMP001");
  await u.click(screen.getByRole("button",{name:"Restock"}));
+ expect(editor().queryByLabelText("Reason for change")).toBeNull();
  await u.type(editor().getByLabelText("Quantity received"),"30");await u.type(editor().getByLabelText("Supplier (optional)"),"whole");await u.click(await screen.findByRole("option",{name:"Wholesale pharmacy"}));
  expect(editor().queryByLabelText("Lot number on package")).toBeNull();
  fireEvent.change(editor().getByLabelText("Expiry date"),{target:{value:"2091-01-01"}});
  expect(editor().getByText("40")).toBeTruthy();
  await u.click(editor().getByRole("button",{name:"Restock"}));
- await screen.findByText("Stock updated successfully.");await screen.findByText("Test Manager · EMP002");expect(calls.find(c=>c.url.endsWith("/stock")).body.supplierId).toBe("sp1");
+ await screen.findByText("Stock updated successfully.");await screen.findByText("Test Manager · EMP002");expect(calls.find(c=>c.url.endsWith("/stock")).body.supplierId).toBe("sp1");expect(calls.find(c=>c.url.endsWith("/stock")).body.reason).toBeUndefined();
  await u.click(screen.getByRole("button",{name:"Stock history",exact:true}));
  await screen.findByText("+30");expect(screen.getByText("+10")).toBeTruthy();
  expect(screen.getAllByText("30 Jun 2090").length).toBeGreaterThan(0);
@@ -116,6 +118,18 @@ test("owner can directly correct newest quantity, including reducing to zero",as
  const b=calls.find(c=>c.url.endsWith("/stock")).body;expect(b.quantity).toBe(0);expect(b.kind).toBe("adjustment");expect(b.batchId).toBe("b1");
 });
 
+test("new category has no reason; existing category edit requires one",async()=>{
+ const u=userEvent.setup();await open(u);
+ await u.click(screen.getByRole("button",{name:"Add category",exact:true}));
+ await u.type(editor().getByLabelText("Category name"),"Cosmetics");
+ expect(editor().queryByLabelText("Reason for change")).toBeNull();
+ await u.click(editor().getByRole("button",{name:"Add category",exact:true}));
+ await screen.findByText("Cosmetics",{exact:true});
+ expect(calls.find(c=>c.url==="/api/catalogue/categories").body.reason).toBeUndefined();
+ const row=screen.getByText("Cosmetics",{exact:true}).closest("tr");
+ await u.click(within(row).getByRole("button",{name:"Edit",exact:true}));
+ expect(editor().getByLabelText("Reason for change").required).toBe(true);
+});
 function stubFetch(fn){vi.stubGlobal("fetch",vi.fn((url,...args)=>fn(String(url).replace("https://example.supabase.co/functions/v1/dosely-api",""),...args)));}
 
 vi.mock("@supabase/supabase-js",()=>({createClient:()=>({auth:{getSession:async()=>({data:{session:{access_token:"synthetic-token-only-for-tests"}},error:null}),signOut:async()=>({error:null}),signInWithPassword:async()=>({error:null})}})}));

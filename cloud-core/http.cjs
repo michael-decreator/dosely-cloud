@@ -6,7 +6,7 @@ const {CatalogueError}=require("./catalogue.cjs");
 const {autoBackup}=require("./cloudBackup.cjs");
 const LIMIT=128*1024;
 const fail=(status,message)=>{throw new CatalogueError(status,message);};
-const ownerConfirmation=(method,path)=>method==="PUT"&&(/^\/api\/shared\/permissions\/[^/]+$/.test(path)||path==="/api/notifications/settings")||method==="POST"&&(/^\/api\/employees\/(invite|update|cancel|refresh)$/.test(path)||path==="/api/notifications/send"||path==="/api/backups/download");
+const ownerConfirmation=(method,path)=>method==="PUT"&&(/^\/api\/shared\/permissions\/[^/]+$/.test(path)||path==="/api/notifications/settings"||path==="/api/profile")||method==="POST"&&(/^\/api\/employees\/(invite|update|cancel|refresh)$/.test(path)||path==="/api/notifications/send"||path==="/api/backups/download");
 async function parseBody(req){
  if(!req.body)return {};
  if(!/^application\/json(?:\s*;.*)?$/i.test(req.headers.get("content-type")||""))fail(415,"Expected JSON.");

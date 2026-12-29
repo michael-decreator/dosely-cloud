@@ -12,6 +12,7 @@ import { api, getSession, getCloudStatus, passwordError } from "./api";
 import "./App.css";
 import Employees from "./Employees.jsx";
 import Catalogue from "./Catalogue.jsx";
+import ProfileSettings from "./ProfileSettings.jsx";
 
 const roleNames = {
   owner: "Owner",
@@ -206,7 +207,7 @@ function Status({ value }) {
   return <span className={`status-pill ${value}`} role="status"><i />{label}</span>;
 }
 
-function Dashboard({ session:originalSession, onLogout, onSessionExpired }) {
+function Dashboard({ session:originalSession, onLogout, onSessionExpired, onProfileSaved }) {
   const connection=useSharedStatus(originalSession,onSessionExpired);
   const session={...originalSession,permissions:connection.permissionList,mode:connection.mode};
   const [page, setPage] = useState("overview");
@@ -320,8 +321,9 @@ function Dashboard({ session:originalSession, onLogout, onSessionExpired }) {
                 <div><dt>Workspace</dt><dd>{workspace.name}</dd></div><div><dt>Account access</dt><dd>Signed in on this device</dd></div><div><dt>Cloud connectivity</dt><dd>{cloud==="online"?"Reachable":cloud} · {connection.mode==="cloud"?"business data stored securely in the cloud":connection.mode.startsWith("saas")?"business data isolated on SaaS host":connection.mode==="shared"?"business data stored on shared host":"business data stored locally"}</dd></div>
                 <div><dt>Session expiry</dt><dd>{Number.isFinite(expiresAt) ? new Date(expiresAt).toLocaleString() : "Automatically renewed"}</dd></div>
               </dl>
-              <p className="muted profile-note">Your profile is read-only. An owner can edit non-owner employee names and roles from Employee management.</p>
+              {user.role!=="owner"&&<p className="muted profile-note">Your owner can edit employee information from Employee management.</p>}
             </section>
+            {user.role==="owner"&&<ProfileSettings session={session} onSaved={onProfileSaved}/>}
           </>}
         </main>
       </div>
@@ -354,6 +356,7 @@ export default function App() {
   }, [load]);
 
   const clearSession = useCallback(() => setSession(null), []);
+  const profileSaved = useCallback(profile => setSession(prev=>prev?{...prev,user:{...prev.user,fullName:profile.fullName},workspace:{...prev.workspace,name:profile.pharmacyName}}:prev), []);
   const sessionExpired = useCallback(() => { load(); }, [load]);
 
   if (loading || error) {
@@ -363,5 +366,5 @@ export default function App() {
     </div></main>;
   }
 
-  return session ? <Dashboard session={session} onLogout={clearSession} onSessionExpired={sessionExpired} /> : <AuthPage onLogin={setSession} />;
+  return session ? <Dashboard session={session} onLogout={clearSession} onSessionExpired={sessionExpired} onProfileSaved={profileSaved} /> : <AuthPage onLogin={setSession} />;
 }

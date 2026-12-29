@@ -173,7 +173,7 @@ async function list(db,auth) {
     };
 }
 async function category(db,auth,body,id=null) {
-    const w=ctx(auth), reason=reasonFor(body), name=clean(body.name,2,80,"Category name");
+    const w=ctx(auth), reason=id?reasonFor(body):"New category", name=clean(body.name,2,80,"Category name");
     return (await transaction(db,async ()=>{
         if (!id) {
             id=randomUUID();
@@ -221,7 +221,7 @@ async function recordMovement(db,auth,item,kind,delta,unitCost,reason,batch=null
     (await writeAudit(db,auth,"stock",id,"stock_"+auditKind,reason,{sku:item.sku,available:before.available},{sku:item.sku,item_id:item.id,available:(await stockBalance(db,w,item.id)).available,quantity_change:delta,unit_cost_minor:unitCost,batch_id:batch?.id??null,lot_number:batch?.lot_number??null,expiry_date:batch?.expiry_date??null,supplier_name:batch?.supplier_name??null}));
 }
 async function createItem(db,auth,body) {
-    const w=ctx(auth), reason=reasonFor(body), values=itemValues(body), expiryPolicy=policy(body.expiryPolicy), opening=integer(body.openingQuantity,0,100000000,"Opening quantity");
+    const w=ctx(auth), reason=body.productId?"New variant":"New product", values=itemValues(body), expiryPolicy=policy(body.expiryPolicy), opening=integer(body.openingQuantity,0,100000000,"Opening quantity");
     return (await transaction(db,async ()=>{
         let p;
         if(body.productId) {
@@ -296,20 +296,22 @@ async function itemHistory(db,auth,id) {
     return {events,created:created?parse(created):null,lastRestock:last?parse(last):null};
 }
 async function setPreferences(db,auth,body) {
-    const w=ctx(auth,true),reason=reasonFor(body),markup=decimal(body.defaultMarkup,100000,"Default markup");
+    const w=ctx(auth,true),markup=decimal(body.defaultMarkup,100000,"Default markup");
     return (await transaction(db,async ()=>{
         const old=(await db.prepare("SELECT * FROM catalogue_preferences WHERE workspace_id=?").get(w));
         current(old||{version:0},body.version);
+        const reason=old?reasonFor(body):"Initial pricing default";
         if(old?.default_markup_bps===markup) conflict("No changes were made.");
         (await db.prepare(`INSERT INTO catalogue_preferences(workspace_id,default_markup_bps) VALUES(?,?)
           ON CONFLICT(workspace_id) DO UPDATE SET default_markup_bps=excluded.default_markup_bps,version=catalogue_preferences.version+1`).run(w,markup));
-        (await writeAudit(db,auth,"settings",w,"default_markup_updated",reason,old,(await db.prepare("SELECT * FROM catalogue_preferences WHERE workspace_id=?").get(w))));
+        (await writeAudit(db,auth,"settings",w,old?"default_markup_updated":"default_markup_created",reason,old,(await db.prepare("SELECT * FROM catalogue_preferences WHERE workspace_id=?").get(w))));
         return (await list(db,auth));
     }));
 }
 async function stock(db,auth,id,body) {
-    const w=ctx(auth,["adjustment","reconcile","metadata"].includes(body.kind)),reason=reasonFor(body);
+    const w=ctx(auth,["adjustment","reconcile","metadata"].includes(body.kind));
     if(!["opening","receipt","adjustment","reconcile","metadata"].includes(body.kind)) bad("Invalid stock operation.");
+    const reason=body.kind==="opening"?"Opening count":body.kind==="receipt"?"Restock":reasonFor(body);
     return (await transaction(db,async ()=>{
         const item=(await get(db,"catalogue_items",w,id)),p=(await get(db,"catalogue_products",w,item.product_id));
         current(item,body.version);
