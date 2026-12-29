@@ -1,5 +1,5 @@
 "use strict";
-const {createHash,randomBytes}=require("node:crypto");
+const {createHash,createHmac,randomInt}=require("node:crypto");
 const {CatalogueError}=require("./catalogue.cjs");
 const mail=require("./emailTransport.cjs");
 const {facade}=require("./db.cjs");
@@ -35,15 +35,20 @@ async function limit(driver,scope,max,minutes){
   return r.attempts<=max;
  });
 }
-async function invited(driver,email,code){
- if(!mail.validEmail(email)||typeof code!=="string"||!/^[a-f0-9]{64}$/i.test(code))fail(400,"Enter the full invitation code and invited email.");
- return txWork(driver,async d=>(await d.prepare("SELECT dosely_data.invited_workspace(?,?) brand").get(email,hash(code.toLowerCase())))?.brand);
+function inviteHash(email,code,secret){
+ if(typeof secret!=="string"||!/^[a-f0-9]{64}$/i.test(secret))fail(503,"Invitation security is not configured. Ask the owner.");
+ if(!mail.validEmail(email)||typeof code!=="string"||!/^\d{6}$/.test(code))fail(400,"Enter the six-digit code and invited email.");
+ return createHmac("sha256",secret).update(JSON.stringify(["dosely-invite-v2",email.trim().toLowerCase(),code])).digest("hex");
 }
-async function employee(d,a,action,body,verifiedOwnerId){
+async function invited(driver,email,code,secret){
+ return txWork(driver,async d=>(await d.prepare("SELECT dosely_data.invited_workspace(?,?) brand").get(email,inviteHash(email,code,secret)))?.brand);
+}
+async function employee(d,a,action,body,verifiedOwnerId,inviteSecret){
  if(a.user.role!=="owner")fail(403,"Owner access required.");
  if(action!=="list"&&verifiedOwnerId!==a.user.id)fail(403,"Confirm your current owner password.");
  const p={};let code;
  if(action==="invite")p.reason="New employee invitation";
+ else if(action==="approve")p.reason="Owner approved verified employee";
  else if(action!=="list")p.reason=text(body.reason,3,500);
  if(["invite","update"].includes(action)){
   p.fullName=text(body.fullName,2,120);
@@ -53,9 +58,9 @@ async function employee(d,a,action,body,verifiedOwnerId){
  if(action==="invite"){
   p.email=text(body.email,3,254).toLowerCase();
   if(!mail.validEmail(p.email))fail(400,"Enter a valid email.");
-  code=randomBytes(32).toString("hex");p.tokenHash=hash(code);
+  code=String(randomInt(1000000)).padStart(6,"0");p.tokenHash=inviteHash(p.email,code,inviteSecret);
  }
- if(["update","cancel"].includes(action)){
+ if(["update","cancel","approve"].includes(action)){
   if(!validId(body.targetId))fail(400,"Invalid employee or invitation.");
   p.targetId=body.targetId;
  }
@@ -69,7 +74,7 @@ async function employee(d,a,action,body,verifiedOwnerId){
  // object the employee function expects. PGlite alone will not expose that.
  try{result=(await d.prepare("SELECT dosely_data.employee_action(?::uuid,?,?::text::jsonb) result").get(a.user.id,action,JSON.stringify(p))).result;}
  catch(e){if(e.code==="P0001"||e.code==="23505")fail(409,"Unable to make that employee change. Refresh the directory; check for an existing invitation or membership.");if(e.code==="22023")fail(400,"The employee details were rejected. Check the employee form; if this persists, contact support.");throw e;}
- const message={list:"Employee directory refreshed.",invite:"Invitation created.",update:"Employee updated.",cancel:"Invitation cancelled."}[action];
+ const message={list:"Employee directory refreshed.",invite:"Invitation created.",update:"Employee updated.",cancel:"Invitation cancelled.",approve:"Employee approved. They can now sign in."}[action];
  return {snapshot:result.snapshot,refreshedAt:result.snapshot.generatedAt,message,...(code?{invitationCode:code,invitationId:result.invitationId,invitedEmail:p.email}: {})};
 }
 async function getSettings(d,a,cfg){
@@ -177,4 +182,4 @@ async function runReports(driver,{cfg=mail.config(),send=mail.send,now=Date.now(
  }
  return sent;
 }
-module.exports={txWork,limit,invited,employee,nextCutoff,getSettings,saveSettings,manual,enqueue,report,runReports,validId,hash};
+module.exports={inviteHash,txWork,limit,invited,employee,nextCutoff,getSettings,saveSettings,manual,enqueue,report,runReports,validId,hash};

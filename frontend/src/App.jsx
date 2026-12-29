@@ -97,7 +97,7 @@ function AuthPage({ onLogin }) {
         await api("/api/auth/login", { method: "POST", body: { email: address, password } });
         // Confirm cloud authorization, rather than trusting browser state.
         const session = await getSession();
-        if (!session) throw new Error("Login was accepted but no session was established. Check your email verification or contact your owner.");
+        if (!session) throw new Error("Login was accepted but no session was established. Check your email verification and ask your owner whether they have approved your account.");
         onLogin(session);
       } else if (mode === "employee-register" || mode === "employee-activate") {
         const code = String(form.get("code") || "").trim();
@@ -156,8 +156,8 @@ function AuthPage({ onLogin }) {
         <div className="auth-panel">
           <div className="mobile-brand"><Brand /></div>
           <p className="eyebrow">{isRegister ? "CREATE ACCOUNT" : isForgot ? "ACCOUNT RECOVERY" : isEnrollment ? "EMPLOYEE ENROLLMENT" : "WELCOME BACK"}</p>
-          <h2>{isRegister ? "Create your workspace" : isForgot ? "Reset your password" : isEmployeeRegister ? "Join as employee" : isActivate ? "Activate invitation" : "Sign in to Dosely"}</h2>
-          <p className="muted">{isRegister ? "Set up an owner account for your business." : isForgot ? "We'll send a recovery link to your email." : isEmployeeRegister ? "Use the code from your employer and create your own password." : isActivate ? "Verify your email first, then enter your invitation code." : "Enter your registered email and password."}</p>
+          <h2>{isRegister ? "Create your workspace" : isForgot ? "Reset your password" : isEmployeeRegister ? "Join as employee" : isActivate ? "Submit for approval" : "Sign in to Dosely"}</h2>
+          <p className="muted">{isRegister ? "Set up an owner account for your business." : isForgot ? "We'll send a recovery link to your email." : isEmployeeRegister ? "Use the six-digit code from your employer and create your own password. Verify your email and submit for approval within 15 minutes." : isActivate ? "Verify your email, then submit your code within 15 minutes of its creation. Your owner must approve your account." : "Enter your registered email and password."}</p>
 
           <Notice>{error}</Notice>
           <Notice kind="success">{notice}</Notice>
@@ -168,7 +168,7 @@ function AuthPage({ onLogin }) {
               <Field label="Your full name" name="fullName" placeholder="First and last name" required maxLength={120} autoComplete="name" />
             </>}
             <Field label="Email address" name="email" type="email" required placeholder="you@example.com" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} />
-            {isEnrollment && <Field label="Invitation code" name="code" required minLength={64} maxLength={64} autoComplete="off" placeholder="Paste the code from your employer" />}
+            {isEnrollment && <Field label="Invitation code" name="code" required minLength={6} maxLength={6} pattern="[0-9]{6}" inputMode="numeric" autoComplete="one-time-code" placeholder="6-digit code" />}
             {!isForgot && <>
               <div className="field">
                 <label htmlFor="auth-password">Password</label>
@@ -180,7 +180,7 @@ function AuthPage({ onLogin }) {
               {needsConfirm && <Field label="Confirm password" name="confirmPassword" type={showPassword ? "text" : "password"} required placeholder="Repeat your password" autoComplete="new-password" />}
             </>}
             {mode === "login" && <button type="button" className="text-link forgot-link" disabled={busy} onClick={() => changeMode("forgot")}>Forgot password?</button>}
-            <button type="submit" className="primary-button" disabled={busy}>{busy ? "Please wait…" : isRegister ? "Create workspace" : isForgot ? "Send recovery email" : isEmployeeRegister ? "Create employee account" : isActivate ? "Activate invitation" : "Sign in"}</button>
+            <button type="submit" className="primary-button" disabled={busy}>{busy ? "Please wait…" : isRegister ? "Create workspace" : isForgot ? "Send recovery email" : isEmployeeRegister ? "Create employee account" : isActivate ? "Submit for approval" : "Sign in"}</button>
           </form>
           <div className="auth-switch">
             {mode === "login" ? <span>Employees need an invitation from the owner.</span> :
@@ -188,7 +188,7 @@ function AuthPage({ onLogin }) {
           </div>
           <div className="auth-switch" style={{marginTop:12}}>
             {mode === "login" && <button className="text-link" disabled={busy} onClick={() => changeMode("employee-register")}>Join as employee</button>}
-            {isEmployeeRegister && <button className="text-link" disabled={busy} onClick={() => changeMode("employee-activate")}>Already verified? Activate invitation</button>}
+            {isEmployeeRegister && <button className="text-link" disabled={busy} onClick={() => changeMode("employee-activate")}>Already verified? Submit for approval</button>}
             {isActivate && <button className="text-link" disabled={busy} onClick={() => changeMode("employee-register")}>Need to create an employee account?</button>}
           </div>
         </div>
@@ -211,6 +211,7 @@ function Dashboard({ session:originalSession, onLogout, onSessionExpired, onProf
   const connection=useSharedStatus(originalSession,onSessionExpired);
   const session={...originalSession,permissions:connection.permissionList,mode:connection.mode};
   const [page, setPage] = useState("overview");
+  const [employeeTab,setEmployeeTab]=useState("employees");
   const [inventoryItem,setInventoryItem]=useState(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [cloud, setCloud] = useState("checking");
@@ -271,6 +272,7 @@ function Dashboard({ session:originalSession, onLogout, onSessionExpired, onProf
   function navigate(next,id=null) {
     if(!canOpen(next))return;
     setInventoryItem(next==="inventory"?id:null);
+    if(next==="employees")setEmployeeTab(id==="pending"?"pending":"employees");
     setPage(next);
     setMenuOpen(false);
   }
@@ -302,14 +304,14 @@ function Dashboard({ session:originalSession, onLogout, onSessionExpired, onProf
       <div className="main-area">
         <header className="topbar">
           <div className="topbar-left"><button className="mobile-menu" onClick={() => setMenuOpen(!menuOpen)} aria-label="Toggle navigation" aria-expanded={menuOpen}>Menu</button><span>{{overview:"Overview",alerts:"Alerts",profile:"My profile",shared:"Shared access & security",backups:"Backup & recovery",notifications:"Email & notifications",employees:"Employees",activity:"Activity log",inventory:"Inventory",customers:"Customers","stock-alerts":"Stock alerts",reports:"Business reports",suppliers:"Suppliers",purchases:"Purchases",pos:"Point of sale",sales:"Sales & receipts","daily-sales":"Daily sales","cash-reconcile":"Cash reconciliation",expenses:"Expenses",financial:"Financial report",reconcile:"Stock reconciliation","stock-report":"Stock report"}[page]}</span></div>
-          <div className="topbar-right"><span className={"shared-status "+(connection.connected?"ok":"warn")}>{connection.connected?(connection.mode==="cloud"?"Dosely cloud connected":connection.mode==="saas"?"Dosely cloud host connected":connection.mode==="saas-preview"?"SaaS preview connected":connection.mode==="shared"?"Shared host connected":"Local host connected"):"Host unreachable"}</span><Status value={cloud} /><button className="secondary-button compact-button" onClick={() => checkCloud()} disabled={cloud === "checking"}>Recheck</button><AlertButton alerts={alerts} active={activePage==="alerts"} onClick={()=>navigate("alerts")}/></div>
+          <div className="topbar-right"><span className={"shared-status "+(connection.connected?"ok":"warn")}>{connection.connected?(connection.mode==="cloud"?"Dosely cloud connected":connection.mode==="saas"?"Dosely cloud host connected":connection.mode==="saas-preview"?"SaaS preview connected":connection.mode==="shared"?"Shared host connected":"Local host connected"):"Host unreachable"}</span><Status value={cloud} /><button className="secondary-button compact-button" onClick={() => checkCloud()} disabled={cloud === "checking"}>Recheck</button><AlertButton alerts={alerts} active={activePage==="alerts"} onClick={()=>{if(alerts.counts?.approvals>0)alerts.setKind("approvals");navigate("alerts");}}/></div>
         </header>
 
         <main className={"main-content phase12-content "+(page==="pos"?"phase12-pos-content":"")}>
           <Notice>{logoutError}</Notice>
           {!connection.connected&&<div className="notice notice-error shared-offline" role="alert">Host unavailable. Do not accept payment or start a new transaction until the host reconnects. An interrupted checkout must be retried with its original reference.</div>}
           {page!==activePage&&<Notice>Access to this page was restricted. Choose an available module.</Notice>}
-          {activePage === "alerts" ? <Alerts alerts={alerts} navigate={navigate} canInventory={["owner","manager"].includes(user.role)&&allowed(session,"inventory")}/> : activePage === "notifications" && user.role==="owner" ? <Notifications/> : activePage === "shared" && user.role==="owner" ? <Shared session={session} connection={connection}/> : activePage === "backups" && user.role==="owner" ? <Backups mode={connection.mode}/> : activePage === "overview" ? (dashboardAllowed?<Analytics session={session} navigate={navigate} liveRevision={connection.revision}/>:<section className="panel shared-panel"><h1>Welcome, {name.split(" ")[0]}.</h1><p>Choose an available module from the sidebar.</p></section>) : activePage === "customers" ? <Customers liveRevision={connection.revision}/> : activePage === "stock-alerts" ? <StockAlerts navigate={navigate} liveRevision={connection.revision}/> : activePage === "reports" ? <BusinessReports liveRevision={connection.revision}/> : activePage === "pos" ? <PointOfSale session={session} connection={connection}/> : activePage === "sales" ? <SalesPage session={session} liveRevision={connection.revision}/> : activePage === "cash-reconcile" && ["owner","manager"].includes(user.role) ? <CashReconciliation/> : activePage === "daily-sales" && ["owner","manager"].includes(user.role) ? <DailySales/> : activePage === "financial" && ["owner","manager"].includes(user.role) ? <Analytics session={session} navigate={navigate} financial liveRevision={connection.revision}/> : activePage === "expenses" && ["owner","manager"].includes(user.role) ? <Expenses session={session}/> : ["stock-report","reconcile"].includes(activePage) && ["owner","manager"].includes(user.role) ? <StockReport session={session} navigate={navigate} reconcile={activePage==="reconcile"}/> : activePage === "suppliers" && ["owner","manager"].includes(user.role) ? <Suppliers navigate={navigate} session={session}/> : activePage === "purchases" && ["owner","manager"].includes(user.role) ? <Purchases session={session} navigate={navigate}/> : activePage === "inventory" && ["owner","manager"].includes(user.role) ? <Catalogue key={inventoryItem||"catalogue"} initialItemId={inventoryItem} role={user.role} canStock={allowed(session,"stock")} liveRevision={connection.revision} mode={connection.mode}/> : ["employees","activity"].includes(activePage) && user.role === "owner" ? <Employees initialTab={activePage === "activity" ? "activity" : "employees"} /> : <>
+          {activePage === "alerts" ? <Alerts alerts={alerts} navigate={navigate} canInventory={["owner","manager"].includes(user.role)&&allowed(session,"inventory")}/> : activePage === "notifications" && user.role==="owner" ? <Notifications/> : activePage === "shared" && user.role==="owner" ? <Shared session={session} connection={connection}/> : activePage === "backups" && user.role==="owner" ? <Backups mode={connection.mode}/> : activePage === "overview" ? (dashboardAllowed?<Analytics session={session} navigate={navigate} liveRevision={connection.revision}/>:<section className="panel shared-panel"><h1>Welcome, {name.split(" ")[0]}.</h1><p>Choose an available module from the sidebar.</p></section>) : activePage === "customers" ? <Customers liveRevision={connection.revision}/> : activePage === "stock-alerts" ? <StockAlerts navigate={navigate} liveRevision={connection.revision}/> : activePage === "reports" ? <BusinessReports liveRevision={connection.revision}/> : activePage === "pos" ? <PointOfSale session={session} connection={connection}/> : activePage === "sales" ? <SalesPage session={session} liveRevision={connection.revision}/> : activePage === "cash-reconcile" && ["owner","manager"].includes(user.role) ? <CashReconciliation/> : activePage === "daily-sales" && ["owner","manager"].includes(user.role) ? <DailySales/> : activePage === "financial" && ["owner","manager"].includes(user.role) ? <Analytics session={session} navigate={navigate} financial liveRevision={connection.revision}/> : activePage === "expenses" && ["owner","manager"].includes(user.role) ? <Expenses session={session}/> : ["stock-report","reconcile"].includes(activePage) && ["owner","manager"].includes(user.role) ? <StockReport session={session} navigate={navigate} reconcile={activePage==="reconcile"}/> : activePage === "suppliers" && ["owner","manager"].includes(user.role) ? <Suppliers navigate={navigate} session={session}/> : activePage === "purchases" && ["owner","manager"].includes(user.role) ? <Purchases session={session} navigate={navigate}/> : activePage === "inventory" && ["owner","manager"].includes(user.role) ? <Catalogue key={inventoryItem||"catalogue"} initialItemId={inventoryItem} role={user.role} canStock={allowed(session,"stock")} liveRevision={connection.revision} mode={connection.mode}/> : ["employees","activity"].includes(activePage) && user.role === "owner" ? <Employees initialTab={activePage === "activity" ? "activity" : employeeTab} onChanged={alerts.reload} /> : <>
             <section className="welcome"><div><p className="eyebrow">ACCOUNT</p><h1>My profile</h1><p className="muted">Your current authenticated account details.</p></div></section>
             <section className="panel profile-panel">
               <div className="profile-header"><span className="avatar large-avatar">{initials}</span><div><h2>{name}</h2><p className="muted">{roleName(user.role)}</p></div></div>

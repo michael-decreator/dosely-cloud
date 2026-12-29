@@ -1,12 +1,12 @@
 import { Select, MetricIcon } from "./UI";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, passwordError } from "./api";
 import "./Employees.css";
 
 const labels = { owner:"Owner", manager:"Manager", staff:"Staff", active:"Active", suspended:"Suspended",
-  pending:"Pending", deactivated:"Deactivated", expired:"Expired", cancelled:"Cancelled" };
+  pending:"Awaiting code", awaiting_approval:"Awaiting approval", deactivated:"Deactivated", expired:"Expired", cancelled:"Cancelled" };
 const actions = { employee_invited:"Employee invited", employee_updated:"Employee updated",
-  invitation_accepted:"Invitation accepted", invitation_cancelled:"Invitation cancelled" };
+  invitation_accepted:"Invitation accepted", employee_approved:"Employee approved", invitation_rejected:"Invitation rejected", invitation_cancelled:"Invitation cancelled" };
 const dateText = (value) => value ? new Date(value).toLocaleString() : "—";
 
 function Badge({ value }) {
@@ -23,7 +23,7 @@ function ChangeDetails({ data }) {
   )}</dl>;
 }
 
-export default function Employees({ initialTab = "employees" }) {
+export default function Employees({ initialTab = "employees", onChanged }) {
   const [directory, setDirectory] = useState({ snapshot:null, refreshedAt:null });
   const [tab, setTab] = useState(initialTab);
   const [form, setForm] = useState(null);
@@ -37,16 +37,26 @@ export default function Employees({ initialTab = "employees" }) {
   const [roleFilter, setRoleFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
 
+  const generation=useRef(0), mutating=useRef(false), formSection=useRef(null);
   useEffect(() => {
-    const controller = new AbortController();
-    setLoading(true);
-    api("/api/employees", { signal:controller.signal })
-      .then(data => { if (!controller.signal.aborted) setDirectory(data); })
-      .catch(err => { if (!controller.signal.aborted) setError(err.message); })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
-    return () => controller.abort();
+    let alive=true,controller;
+    async function load(initial=false){
+      if(mutating.current)return;
+      const ticket=++generation.current;
+      controller?.abort();controller=new AbortController();
+      try{
+        const data=await api("/api/employees",{signal:controller.signal});
+        if(alive&&ticket===generation.current)setDirectory(data);
+      }catch(err){if(alive&&ticket===generation.current&&initial)setError(err.message);}
+      finally{if(alive&&ticket===generation.current)setLoading(false);}
+    }
+    load(true);
+    const refresh=()=>load(), timer=setInterval(refresh,30000);
+    window.addEventListener("focus",refresh);window.addEventListener("online",refresh);
+    return()=>{alive=false;controller?.abort();clearInterval(timer);window.removeEventListener("focus",refresh);window.removeEventListener("online",refresh);};
   }, []);
   useEffect(() => { setTab(initialTab); }, [initialTab]);
+  useEffect(()=>{if(form)formSection.current?.scrollIntoView?.({block:"start",behavior:"smooth"});},[form]);
 
   const employees = directory.snapshot?.employees || [];
   const invitations = directory.snapshot?.invitations || [];
@@ -56,7 +66,8 @@ export default function Employees({ initialTab = "employees" }) {
   const filteredEmployees = useMemo(() => employees.filter(item => match(item) &&
     (roleFilter === "all" || item.role === roleFilter) &&
     (statusFilter === "all" || item.status === statusFilter)), [employees,query,roleFilter,statusFilter]);
-  const filteredInvitations = invitations.filter(match);
+  const pending=invitations.filter(i=>i.status==="awaiting_approval");
+  const filteredInvitations = invitations.filter(i=>match(i)&&(tab!=="pending"||i.status==="awaiting_approval"));
 
   function open(kind, item = null) {
     setForm({ kind,item });
@@ -81,13 +92,15 @@ export default function Employees({ initialTab = "employees" }) {
       body.role = fields.get("role");
     }
     if (form.kind === "invite") body.email = String(fields.get("email") || "").trim();
-    if (form.kind === "update" || form.kind === "cancel") body.targetId = form.item.id;
+    if (["update","cancel","approve"].includes(form.kind)) body.targetId = form.item.id;
     if (form.kind === "update") body.status = fields.get("status");
 
+    mutating.current=true;++generation.current;
     setBusy(true); setError(""); setMessage(""); setWarning("");
     try {
       const data = await api("/api/employees/" + form.kind, { method:"POST", body });
       setDirectory(data);
+      onChanged?.();
       setMessage(data.message);
       setWarning(data.warning || "");
       setForm(null);
@@ -100,7 +113,7 @@ export default function Employees({ initialTab = "employees" }) {
       // No automatic retry: a cloud action might have committed before a timeout.
       const input = element.elements.namedItem("password");
       if (input) input.value = "";
-    } finally { setBusy(false); }
+    } finally { mutating.current=false;setBusy(false); }
   }
 
   async function copy() {
@@ -112,7 +125,7 @@ export default function Employees({ initialTab = "employees" }) {
     }
   }
 
-  const formTitles = { refresh:"Refresh employee directory", invite:"Invite employee", update:"Edit employee", cancel:"Cancel invitation" };
+  const formTitles = { refresh:"Refresh employee directory", invite:"Invite employee", update:"Edit employee", cancel:form?.item?.status==="awaiting_approval"?"Reject approval request":"Cancel invitation", approve:"Approve employee" };
 
   return <section className="employees-page">
     <div className="welcome">
@@ -129,16 +142,17 @@ export default function Employees({ initialTab = "employees" }) {
 
     {inviteCode && <section className="panel invite-code-panel">
       <h2>Invitation created</h2>
-      <p className="muted">Send this code privately to the invited employee. They should choose Join as employee on the login page. The code is valid for seven days and cannot be retrieved later.</p>
+      <p className="muted">Send this code privately to the invited employee. They should choose Join as employee on the login page. The six-digit code expires 15 minutes after creation. The employee must verify their email and submit the code before expiry. You must then approve their request.</p>
       <label className="field"><span>Invitation code</span><input readOnly value={inviteCode} onFocus={e=>e.target.select()} /></label>
       <div className="employee-actions"><button className="primary-button employee-primary" onClick={copy}>Copy invitation code</button><button className="secondary-button" onClick={() => setInviteCode("")}>Close</button></div>
     </section>}
 
-    {form && <section className="panel employee-form-panel">
+    {form && <section ref={formSection} className="panel employee-form-panel">
       <div className="section-heading"><div><h2>{formTitles[form.kind]}</h2>
         <p className="muted">{form.kind === "refresh" ? "Confirm your password to download the current roster." :
-          form.kind === "cancel" ? "This makes the pending invitation unusable." :
-          form.kind === "invite" ? "The employee sets their own password after receiving the invitation." :
+          form.kind === "cancel" ? `Reject or cancel the invitation for ${form.item.fullName} · ${form.item.email}.` :
+          form.kind === "approve" ? `Approve ${form.item.fullName} · ${form.item.email} as ${labels[form.item.role]}. This grants access to your pharmacy.` :
+          form.kind === "invite" ? "The employee sets their own password, verifies their email and requests your approval within 15 minutes." :
           `Editing ${form.item.employeeId} · ${form.item.email}`}</p></div>
         <button className="secondary-button compact-button" disabled={busy} onClick={() => {setForm(null);setError("");}}>Close</button>
       </div>
@@ -166,11 +180,11 @@ export default function Employees({ initialTab = "employees" }) {
       <div className="summary-grid">
         <article className="panel summary-panel"><MetricIcon label="Team members"/><p>Team members</p><strong>{employees.length}</strong><span>Includes the owner</span></article>
         <article className="panel summary-panel"><MetricIcon label="Active accounts"/><p>Active accounts</p><strong className="positive">{employees.filter(e=>e.status==="active").length}</strong><span>Last verified directory</span></article>
-        <article className="panel summary-panel"><MetricIcon label="Pending invitations"/><p>Pending invitations</p><strong>{invitations.filter(i=>i.status==="pending" && Date.parse(i.expiresAt)>Date.now()).length}</strong><span>Awaiting acceptance</span></article>
+        <article className="panel summary-panel"><MetricIcon label="Pending invitations"/><p>Pending invitations</p><strong>{invitations.filter(i=>i.status==="pending" && Date.parse(i.expiresAt)>Date.now()).length+pending.length}</strong><span>{pending.length? <button className="text-link" onClick={()=>setTab("pending")}>Review {pending.length} awaiting approval</button>:"Awaiting employee response"}</span></article>
       </div>
       <section className="panel employee-table-panel">
         <nav className="employee-tabs" aria-label="Employee sections">
-          {[["employees","Employees"],["invitations","Invitations"],["activity","Activity log"]].map(([value,title]) =>
+          {[["employees","Employees"],["invitations","Invitations"],["pending",`Pending approvals (${pending.length})`],["activity","Activity log"]].map(([value,title]) =>
             <button key={value} className={tab===value?"employee-tab-active":""} onClick={()=>setTab(value)} aria-current={tab===value?"page":undefined}>{title}</button>
           )}
         </nav>
@@ -192,15 +206,15 @@ export default function Employees({ initialTab = "employees" }) {
           {!filteredEmployees.length && <tr><td colSpan={5} className="employee-empty">No matching employees.</td></tr>}
         </tbody></table></div>}
 
-        {tab==="invitations" && <div className="employee-scroll"><table className="employee-table"><thead><tr>
-          <th>Name / email</th><th>ID / role</th><th>Status</th><th>Expires</th><th>Actions</th></tr></thead><tbody>
+        {["invitations","pending"].includes(tab) && <div className="employee-scroll"><table className="employee-table"><thead><tr>
+          <th>Name / email</th><th>ID / role</th><th>Status</th><th>{tab==="pending"?"Requested at":"Code expires / requested"}</th><th>Actions</th></tr></thead><tbody>
           {filteredInvitations.map(i=>{
             const status=i.status==="pending" && Date.parse(i.expiresAt)<=Date.now()?"expired":i.status;
             return <tr key={i.id}><td><strong>{i.fullName}</strong><small>{i.email}</small></td><td>{i.employeeId}<small>{labels[i.role]}</small></td>
-              <td><Badge value={status}/></td><td>{dateText(i.expiresAt)}</td><td>{["pending","expired"].includes(status)?
+              <td><Badge value={status}/></td><td>{dateText(status==="awaiting_approval"?i.requestedAt:i.expiresAt)}</td><td>{status==="awaiting_approval"?<div className="employee-actions"><button className="primary-button employee-primary" disabled={busy} aria-label={`Approve ${i.fullName}`} onClick={()=>open("approve",i)}>Approve</button><button className="secondary-button" disabled={busy} aria-label={`Reject ${i.fullName}`} onClick={()=>open("cancel",i)}>Reject</button></div>:["pending","expired"].includes(status)?
               <button className="text-link" disabled={busy} onClick={()=>open("cancel",i)}>Cancel</button>:<span className="muted">—</span>}</td></tr>;
           })}
-          {!filteredInvitations.length && <tr><td colSpan={5} className="employee-empty">No matching invitations.</td></tr>}
+          {!filteredInvitations.length && <tr><td colSpan={5} className="employee-empty">{tab==="pending"?"No employees awaiting approval.":"No matching invitations."}</td></tr>}
         </tbody></table></div>}
 
         {tab==="activity" && <div className="employee-activity">

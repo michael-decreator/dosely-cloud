@@ -68,9 +68,9 @@ route("PUT","/api/profile",owner,(d,a,r)=>profile.saveProfile(d,a,r.body,r.verif
 route("GET","/api/auth/me",all,async(d,a)=>({user:a.user,workspace:a.workspace,membershipId:a.membershipId,mode:"cloud",permissions:await sec.access(d,a)}));
 route("GET","/api/cloud-health",all,async()=>({connected:true}));
 route("GET","/api/employees",owner,(d,a,r)=>services.employee(d,a,"list",{},r.verifiedOwnerId));
-for(const [endpoint,action] of [["refresh","list"],["invite","invite"],["update","update"],["cancel","cancel"]])route("POST","/api/employees/"+endpoint,owner,(d,a,r)=>{
+for(const [endpoint,action] of [["refresh","list"],["invite","invite"],["update","update"],["cancel","cancel"],["approve","approve"]])route("POST","/api/employees/"+endpoint,owner,(d,a,r)=>{
  if(r.verifiedOwnerId!==a.user.id)fail(403,"Confirm your current owner password.");
- return services.employee(d,a,action,r.body,r.verifiedOwnerId);
+ return services.employee(d,a,action,r.body,r.verifiedOwnerId,r.inviteSecret);
 },endpoint==="invite"?201:200);
 route("GET","/api/notifications",owner,(d,a,r)=>services.getSettings(d,a,r.mailConfig));
 route("PUT","/api/notifications/settings",owner,(d,a,r)=>services.saveSettings(d,a,r.body,r.verifiedOwnerId,r.mailConfig));
@@ -109,14 +109,14 @@ async function execute(driver,verifiedUserId,request){
    await tx.query("SET LOCAL statement_timeout='12s'",[]);
    await tx.query("SELECT pg_catalog.pg_advisory_xact_lock(200026)",[]);
    const a=(await tx.query("SELECT dosely_data.authorize_actor($1::uuid) AS actor",[verifiedUserId])).rows[0]?.actor;
-   if(!a)return error(403,"Your account is not an active member of this pharmacy.");
+   if(!a)return error(403,"Your account is not an active member of this pharmacy. If you recently joined, wait for the owner to approve your request.");
    const d=facade(tx),needed=sec.needs(path,method,a.user.role);
    const allowed=await sec.access(d,a);
    if(!r.roles.includes(a.user.role)||!needed.every(p=>allowed.includes(p))){
     await auditDenied(d,a,needed.length?needed:["restricted role"]);
     return error(403,"Your owner has restricted this operation. Ask the owner to review your access.");
    }
-   const data=await r.fn(d,a,{body,query,verifiedOwnerId:request.verifiedOwnerId,mailConfig:request.mailConfig||mail.config()},...args);
+   const data=await r.fn(d,a,{body,query,verifiedOwnerId:request.verifiedOwnerId,inviteSecret:request.inviteSecret,mailConfig:request.mailConfig||mail.config()},...args);
    return {status:r.status,body:{status:"success",...data}};
   });
  }catch(e){

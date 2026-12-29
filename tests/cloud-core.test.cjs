@@ -196,11 +196,11 @@ test("server SQL arguments are bound, identifiers and numeric text are preserved
 });
 
 const services=require("../cloud-core/cloudServices.cjs"),{createHandler,createJobsHandler}=require("../cloud-core/http.cjs"),backup=require("../cloud-core/cloudBackup.cjs"),mail=require("../cloud-core/emailTransport.cjs");
-const cfg={ready:true,key:"test-key",from:"reports@example.invalid"};
+const cfg={ready:true,key:"test-key",from:"reports@example.invalid"},inviteSecret="c".repeat(64);
 test("HTTP verifies identity, blocks foreign origins, authenticates owner confirmation and protects invitation activation",async()=>{
  const newUser=randomUUID(),email="invited@example.invalid",pw="test-owner-password-long",calls=[];
- const auth={verify:async t=>{const role=Object.keys(u).find(k=>t==="verified-token-example-"+k);return role?{id:u[role],email:role+"@example.invalid",email_confirmed_at:new Date().toISOString()}:null;},reauthenticate:async(e,p,id)=>p===pw&&id===u.owner,signupLink:async(...a)=>{calls.push(a);return "https://example.invalid/verified";},activate:async(e,p,h)=>{if(e!==email||p!==pw)return null;await services.txWork(driver,d=>d.prepare("SELECT dosely_data.activate_invited(?::uuid,?)").get(newUser,h));return {userId:newUser};}};
- const handler=createHandler({driver,auth,origin:"https://app.example.invalid",mailConfig:cfg,send:async()=> "mock-id"});
+ const auth={verify:async t=>{const role=Object.keys(u).find(k=>t==="verified-token-example-"+k);return role?{id:u[role],email:role+"@example.invalid",email_confirmed_at:new Date().toISOString()}:null;},reauthenticate:async(e,p,id)=>p===pw&&id===u.owner,signupLink:async(...a)=>{calls.push(a);return "https://example.invalid/verified";},activate:async(e,p,h)=>{if(e!==email||p!==pw)return null;try{const r=await services.txWork(driver,d=>d.prepare("SELECT dosely_data.activate_invited(?::uuid,?) result").get(newUser,h));return {userId:newUser,status:r.result.status};}catch(e){if(["42501","P0001","23505"].includes(e.code))return null;throw e;}}};
+ const handler=createHandler({driver,auth,origin:"https://app.example.invalid",mailConfig:cfg,inviteSecret,send:async()=> "mock-id"});
  const http=async(role,method,path,body,origin="https://app.example.invalid")=>handler(new Request("https://test.invalid/functions/v1/dosely-api/api/"+path,{method,headers:{origin,"Content-Type":"application/json",...(role?{Authorization:"Bearer verified-token-example-"+role}:{})},...(body?{body:JSON.stringify(body)}:{})}));
  assert.equal((await http(null,"GET","auth/me")).status,401);
  assert.equal((await http("owner","GET","auth/me",null,"https://bad.invalid")).status,403);
@@ -208,14 +208,31 @@ test("HTTP verifies identity, blocks foreign origins, authenticates owner confir
  const body={fullName:"Invited Staff",email,role:"staff",password:pw,verifiedOwnerId:u.owner};
  assert.equal((await http("staff","POST","employees/invite",body)).status,403);
  assert.equal((await http("owner","POST","employees/invite",{...body,password:"incorrect-password-long"})).status,403);
- const r=await http("owner","POST","employees/invite",body),data=await r.json();assert.equal(r.status,201,JSON.stringify(data));assert.match(data.invitationCode,/^[a-f0-9]{64}$/);
- assert.equal((await http(null,"POST","enrollment/register",{email,password:pw,code:"1".repeat(64)})).status,400);
+ const r=await http("owner","POST","employees/invite",body),data=await r.json();assert.equal(r.status,201,JSON.stringify(data));assert.match(data.invitationCode,/^\d{6}$/);
+ assert.equal((await http(null,"POST","enrollment/register",{email,password:pw,code:data.invitationCode==="111111"?"222222":"111111"})).status,400);
  assert.equal(calls.length,0);
  const reg=await http(null,"POST","enrollment/register",{email,password:pw,code:data.invitationCode});assert.equal(reg.status,202,await reg.text());assert.equal(calls.length,1);
  await db.query("INSERT INTO auth.users(id,email,email_confirmed_at) VALUES($1,$2,now())",[newUser,email]);
- const act=await http(null,"POST","enrollment/activate",{email,password:pw,code:data.invitationCode});assert.equal(act.status,200,await act.text());
+ const duration=(await db.query("SELECT extract(epoch FROM expires_at-created_at)::int seconds FROM dosely_private.employee_invitations WHERE id=$1",[data.invitationId])).rows[0].seconds;
+ assert.equal(duration,900);
+ const approve={targetId:data.invitationId,password:pw};
+ assert.equal((await http("owner","POST","employees/approve",approve)).status,409);
+ const act=await http(null,"POST","enrollment/activate",{email,password:pw,code:data.invitationCode});assert.equal(act.status,202,await act.text());
+ assert.equal((await execute(driver,newUser,{method:"GET",path:"/api/auth/me"})).status,403);
+ const pending=await ok("owner","GET","employees");assert.equal(pending.snapshot.invitations.find(i=>i.id===data.invitationId).status,"awaiting_approval");
+ const alerts=await ok("owner","GET","alerts",{},{kind:"approvals"});assert.equal(alerts.counts.approvals,1);assert.equal(alerts.rows[0].email,email);
+ const staff=await ok("staff","GET","alerts");assert.equal(staff.counts.approvals,undefined);
+ await reject("staff","GET","alerts",{},{kind:"approvals"});
+ assert.equal((await http("staff","POST","employees/approve",approve)).status,403);
+ assert.equal((await http("owner","POST","employees/approve",{...approve,password:"incorrect-password-long"})).status,403);
+ // Expiry affects the code, not an already verified approval request.
+ await db.query("UPDATE dosely_private.employee_invitations SET expires_at=now()-interval '1 minute' WHERE id=$1",[data.invitationId]);
+ const approved=await http("owner","POST","employees/approve",approve),result=await approved.json();assert.equal(approved.status,200,JSON.stringify(result));
+ assert.ok(result.snapshot.activity.some(x=>x.action==="employee_approved"));
  const me=await execute(driver,newUser,{method:"GET",path:"/api/auth/me"});assert.equal(me.status,200);assert.equal(me.body.user.role,"staff");
- await db.exec("SET ROLE authenticated");try{await assert.rejects(()=>db.query("SELECT public.accept_employee_invite($1)",[services.hash(data.invitationCode)]),/permission denied/);}finally{await db.exec("RESET ROLE");}
+ assert.equal((await ok("owner","GET","alerts")).counts.approvals,0);
+ assert.equal((await http("owner","POST","employees/approve",approve)).status,409);
+ await db.exec("SET ROLE authenticated");try{await assert.rejects(()=>db.query("SELECT public.accept_employee_invite($1)",[services.inviteHash(email,data.invitationCode,inviteSecret)]),/permission denied/);}finally{await db.exec("RESET ROLE");}
 });
 test("daily and weekly reports, provider retries, deduplication and scoped owner settings",async()=>{
  const settings={version:0,active:true,daily_enabled:true,weekly_enabled:true,daily_time:"23:30",weekly_time:"23:30",weekly_day:0};
@@ -330,13 +347,13 @@ test("invitation payload binds as text before jsonb to avoid hosted Postgres.js 
   return tx.query(sql,args);
  }})),onError:e=>{err=e;}};
  const auth={verify:async()=>({id:u.owner,email:"owner@example.invalid",email_confirmed_at:new Date().toISOString()}),reauthenticate:async(e,p,id)=>p===pw&&id===u.owner};
- const handler=createHandler({driver:hostedDriver,auth,origin:"https://app.example.invalid",mailConfig:cfg,send:async()=>{throw new Error("provider unavailable");}});
+ const handler=createHandler({driver:hostedDriver,auth,origin:"https://app.example.invalid",mailConfig:cfg,inviteSecret,send:async()=>{throw new Error("provider unavailable");}});
  const invite=async(password)=>handler(new Request("https://test.invalid/functions/v1/dosely-api/api/employees/invite",{method:"POST",headers:{origin:"https://app.example.invalid","Content-Type":"application/json",Authorization:"Bearer verified-token-example-owner"},body:JSON.stringify({fullName:"Hosted Employee",email,role:"staff",password})}));
  const wrong=await invite("incorrect-password-long");assert.equal(wrong.status,403);
  assert.equal(calls,0);
  const r=await invite(pw),body=await r.json();
  assert.equal(r.status,201,JSON.stringify(body));assert.equal(calls,1);
- assert.match(body.invitationCode,/^[a-f0-9]{64}$/);assert.match(body.warning,/email delivery is not confirmed/i);
+ assert.match(body.invitationCode,/^\d{6}$/);assert.match(body.warning,/email delivery is not confirmed/i);
  assert.equal(body.snapshot.invitations.find(x=>x.id===body.invitationId).email,email);
  assert.ok(body.snapshot.activity.some(x=>x.action==="employee_invited"&&x.reason==="New employee invitation"));
  assert.equal((await req("owner","POST","employees/cancel",{targetId:body.invitationId},{},{verifiedOwnerId:u.owner})).status,400);
@@ -376,4 +393,22 @@ test("new catalogue, supplier and customer records have automatic audit reasons;
  const ch=await ok("owner","GET","operations/customers/"+cu.id);
  assert.ok(ch.events.some(x=>x.action==="Customer registered"&&x.reason==="New customer"));
  assert.ok(ch.events.some(x=>x.action==="Customer updated"&&x.reason==="Correct spelling"));
+});
+
+test("expired codes cannot create requests and rejecting a verified request blocks access",async()=>{
+ const opts={verifiedOwnerId:u.owner,inviteSecret},email="expiry-rejection@example.invalid",uid=randomUUID();
+ const first=await ok("owner","POST","employees/invite",{fullName:"Pending Staff",email,role:"staff"},{},opts);
+ await db.query("INSERT INTO auth.users(id,email,email_confirmed_at) VALUES($1,$2,now())",[uid,email]);
+ const h=services.inviteHash(email,first.invitationCode,inviteSecret);
+ await db.query("UPDATE dosely_private.employee_invitations SET expires_at=now()-interval '1 minute' WHERE id=$1",[first.invitationId]);
+ assert.equal(await services.invited(driver,email,first.invitationCode,inviteSecret),null);
+ await assert.rejects(()=>services.txWork(driver,d=>d.prepare("SELECT dosely_data.activate_invited(?::uuid,?) result").get(uid,h)),/expired/);
+ const next=await ok("owner","POST","employees/invite",{fullName:"Pending Staff",email,role:"staff"},{},opts);
+ const newHash=services.inviteHash(email,next.invitationCode,inviteSecret);
+ await services.txWork(driver,d=>d.prepare("SELECT dosely_data.activate_invited(?::uuid,?) result").get(uid,newHash));
+ const rejected=await ok("owner","POST","employees/cancel",{targetId:next.invitationId,reason:"Not authorized"},{},opts);
+ assert.equal(rejected.snapshot.invitations.find(i=>i.id===next.invitationId).status,"cancelled");
+ assert.ok(rejected.snapshot.activity.some(a=>a.action==="invitation_rejected"));
+ assert.equal((await execute(driver,uid,{method:"GET",path:"/api/auth/me"})).status,403);
+ assert.equal((await ok("owner","GET","alerts")).counts.approvals,0);
 });

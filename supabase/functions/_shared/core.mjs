@@ -1935,8 +1935,10 @@ var require_alerts = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 			"summary",
 			"expiry",
 			"stock",
-			"refunds"
+			"refunds",
+			"approvals"
 		].includes(kind) || !Number.isSafeInteger(page) || page < 1 || page > 1e5) throw new CatalogueError(400, "Invalid alerts filter.");
+		if (kind === "approvals" && auth.user.role !== "owner") throw new CatalogueError(403, "Owner required.");
 		const w = auth.workspace.id, today = dateAt(now, 0), until = dateAt(now, 14), refundSince = dateAt(now, -13), tomorrow = dateAt(now, 1);
 		const stock = `WITH active AS (${active}) SELECT a.id,a.name,a.sku,a.category,0 AS quantity FROM active a
  JOIN catalogue_stock_movements m ON m.workspace_id=? AND m.item_id=a.id
@@ -1972,6 +1974,20 @@ var require_alerts = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 			}
 		};
 		const counts = Object.fromEntries(await asyncMap(Object.entries(queries), async ([key, { sql, args }]) => [key, (await db.prepare("SELECT COUNT(*) n FROM (" + sql + ")").get(...args)).n]));
+		if (auth.user.role === "owner") {
+			const { result } = await db.prepare("SELECT dosely_data.employee_approval_alerts(?::uuid,?) result").get(auth.user.id, kind === "approvals" ? page : 1);
+			counts.approvals = result.count;
+			if (kind === "approvals") return {
+				counts,
+				today,
+				until,
+				refundSince,
+				kind,
+				page: result.page,
+				pages: result.pages,
+				rows: result.rows
+			};
+		}
 		const pages = kind === "summary" ? 1 : Math.max(1, Math.ceil(counts[kind] / PAGE_SIZE)), currentPage = Math.min(page, pages);
 		const query = queries[kind];
 		return {
@@ -2074,7 +2090,7 @@ var require_emailTransport = /* @__PURE__ */ __commonJSMin(((exports, module) =>
 }));
 // cloud-core/cloudServices.cjs
 var require_cloudServices = /* @__PURE__ */ __commonJSMin(((exports, module) => {
-	const { createHash, randomBytes } = __require("node:crypto");
+	const { createHash, createHmac, randomInt } = __require("node:crypto");
 	const { CatalogueError } = require_catalogue();
 	const mail = require_emailTransport();
 	const { facade } = require_db();
@@ -2118,16 +2134,25 @@ var require_cloudServices = /* @__PURE__ */ __commonJSMin(((exports, module) => 
   attempts=CASE WHEN confirmation_limits.start_at < now()-(?::int*interval '1 minute') THEN 1 ELSE confirmation_limits.attempts+1 END RETURNING attempts`).get(scope, minutes, minutes)).attempts <= max;
 		});
 	}
-	async function invited(driver, email, code) {
-		if (!mail.validEmail(email) || typeof code !== "string" || !/^[a-f0-9]{64}$/i.test(code)) fail(400, "Enter the full invitation code and invited email.");
-		return txWork(driver, async (d) => (await d.prepare("SELECT dosely_data.invited_workspace(?,?) brand").get(email, hash(code.toLowerCase())))?.brand);
+	function inviteHash(email, code, secret) {
+		if (typeof secret !== "string" || !/^[a-f0-9]{64}$/i.test(secret)) fail(503, "Invitation security is not configured. Ask the owner.");
+		if (!mail.validEmail(email) || typeof code !== "string" || !/^\d{6}$/.test(code)) fail(400, "Enter the six-digit code and invited email.");
+		return createHmac("sha256", secret).update(JSON.stringify([
+			"dosely-invite-v2",
+			email.trim().toLowerCase(),
+			code
+		])).digest("hex");
 	}
-	async function employee(d, a, action, body, verifiedOwnerId) {
+	async function invited(driver, email, code, secret) {
+		return txWork(driver, async (d) => (await d.prepare("SELECT dosely_data.invited_workspace(?,?) brand").get(email, inviteHash(email, code, secret)))?.brand);
+	}
+	async function employee(d, a, action, body, verifiedOwnerId, inviteSecret) {
 		if (a.user.role !== "owner") fail(403, "Owner access required.");
 		if (action !== "list" && verifiedOwnerId !== a.user.id) fail(403, "Confirm your current owner password.");
 		const p = {};
 		let code;
 		if (action === "invite") p.reason = "New employee invitation";
+		else if (action === "approve") p.reason = "Owner approved verified employee";
 		else if (action !== "list") p.reason = text(body.reason, 3, 500);
 		if (["invite", "update"].includes(action)) {
 			p.fullName = text(body.fullName, 2, 120);
@@ -2137,10 +2162,14 @@ var require_cloudServices = /* @__PURE__ */ __commonJSMin(((exports, module) => 
 		if (action === "invite") {
 			p.email = text(body.email, 3, 254).toLowerCase();
 			if (!mail.validEmail(p.email)) fail(400, "Enter a valid email.");
-			code = randomBytes(32).toString("hex");
-			p.tokenHash = hash(code);
+			code = String(randomInt(1e6)).padStart(6, "0");
+			p.tokenHash = inviteHash(p.email, code, inviteSecret);
 		}
-		if (["update", "cancel"].includes(action)) {
+		if ([
+			"update",
+			"cancel",
+			"approve"
+		].includes(action)) {
 			if (!validId(body.targetId)) fail(400, "Invalid employee or invitation.");
 			p.targetId = body.targetId;
 		}
@@ -2160,7 +2189,8 @@ var require_cloudServices = /* @__PURE__ */ __commonJSMin(((exports, module) => 
 			list: "Employee directory refreshed.",
 			invite: "Invitation created.",
 			update: "Employee updated.",
-			cancel: "Invitation cancelled."
+			cancel: "Invitation cancelled.",
+			approve: "Employee approved. They can now sign in."
 		}[action];
 		return {
 			snapshot: result.snapshot,
@@ -2363,6 +2393,7 @@ var require_cloudServices = /* @__PURE__ */ __commonJSMin(((exports, module) => 
 		return sent;
 	}
 	module.exports = {
+		inviteHash,
 		txWork,
 		limit,
 		invited,
@@ -2696,10 +2727,11 @@ var require_dispatch = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 		["refresh", "list"],
 		["invite", "invite"],
 		["update", "update"],
-		["cancel", "cancel"]
+		["cancel", "cancel"],
+		["approve", "approve"]
 	]) route("POST", "/api/employees/" + endpoint, owner, (d, a, r) => {
 		if (r.verifiedOwnerId !== a.user.id) fail(403, "Confirm your current owner password.");
-		return services.employee(d, a, action, r.body, r.verifiedOwnerId);
+		return services.employee(d, a, action, r.body, r.verifiedOwnerId, r.inviteSecret);
 	}, endpoint === "invite" ? 201 : 200);
 	route("GET", "/api/notifications", owner, (d, a, r) => services.getSettings(d, a, r.mailConfig));
 	route("PUT", "/api/notifications/settings", owner, (d, a, r) => services.saveSettings(d, a, r.body, r.verifiedOwnerId, r.mailConfig));
@@ -2746,7 +2778,7 @@ var require_dispatch = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 				await tx.query("SET LOCAL statement_timeout='12s'", []);
 				await tx.query("SELECT pg_catalog.pg_advisory_xact_lock(200026)", []);
 				const a = (await tx.query("SELECT dosely_data.authorize_actor($1::uuid) AS actor", [verifiedUserId])).rows[0]?.actor;
-				if (!a) return error(403, "Your account is not an active member of this pharmacy.");
+				if (!a) return error(403, "Your account is not an active member of this pharmacy. If you recently joined, wait for the owner to approve your request.");
 				const d = facade(tx), needed = sec.needs(path, method, a.user.role);
 				const allowed = await sec.access(d, a);
 				if (!r.roles.includes(a.user.role) || !needed.every((p) => allowed.includes(p))) {
@@ -2757,6 +2789,7 @@ var require_dispatch = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 					body,
 					query,
 					verifiedOwnerId: request.verifiedOwnerId,
+					inviteSecret: request.inviteSecret,
 					mailConfig: request.mailConfig || mail.config()
 				}, ...args);
 				return {
@@ -2801,7 +2834,7 @@ var require_http = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 	const fail = (status, message) => {
 		throw new CatalogueError(status, message);
 	};
-	const ownerConfirmation = (method, path) => method === "PUT" && (/^\/api\/shared\/permissions\/[^/]+$/.test(path) || path === "/api/notifications/settings" || path === "/api/profile") || method === "POST" && (/^\/api\/employees\/(invite|update|cancel|refresh)$/.test(path) || path === "/api/notifications/send" || path === "/api/backups/download");
+	const ownerConfirmation = (method, path) => method === "PUT" && (/^\/api\/shared\/permissions\/[^/]+$/.test(path) || path === "/api/notifications/settings" || path === "/api/profile") || method === "POST" && (/^\/api\/employees\/(invite|update|cancel|refresh|approve)$/.test(path) || path === "/api/notifications/send" || path === "/api/backups/download");
 	async function parseBody(req) {
 		if (!req.body) return {};
 		if (!/^application\/json(?:\s*;.*)?$/i.test(req.headers.get("content-type") || "")) fail(415, "Expected JSON.");
@@ -2838,7 +2871,7 @@ var require_http = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 	function token(req) {
 		return (req.headers.get("authorization") || "").match(/^Bearer ([^\s]{20,8192})$/i)?.[1] || null;
 	}
-	function createHandler({ driver, auth, origin, mailConfig = mail.config(), send = mail.send, storage, publicOrigin = origin }) {
+	function createHandler({ driver, auth, origin, mailConfig = mail.config(), send = mail.send, storage, publicOrigin = origin, inviteSecret }) {
 		const allowed = new Set(Array.isArray(origin) ? origin : [origin]);
 		return async (req) => {
 			const url = new URL(req.url), o = req.headers.get("origin");
@@ -2879,38 +2912,33 @@ var require_http = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 				const query = Object.fromEntries(url.searchParams);
 				if (path === "/api/enrollment/register" && req.method === "POST") {
 					const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "", code = typeof body.code === "string" ? body.code.trim() : "";
-					if (!mail.validEmail(email) || !passwordValid(body.password) || !/^[a-f0-9]{64}$/i.test(code)) fail(400, "Enter the invited email, a valid password and the full code.");
+					if (!mail.validEmail(email) || !passwordValid(body.password) || !/^\d{6}$/.test(code)) fail(400, "Enter the invited email, a valid password and the six-digit code.");
 					if (!await services.limit(driver, "enroll:" + services.hash(email), 5, 15)) fail(429, "Too many requests. Wait before trying again.");
-					const brand = await services.invited(driver, email, code);
+					const brand = await services.invited(driver, email, code, inviteSecret);
 					if (!brand) fail(400, "Invalid or expired invitation for this email.");
 					if (!mailConfig.ready) fail(503, "Email delivery is not configured. Ask the owner.");
 					const link = await auth.signupLink(email, body.password, brand, publicOrigin + "/confirmed.html");
 					if (!link) fail(409, "Registration could not be confirmed. If you already have an account, verify or reset its password, then activate the invitation.");
 					try {
-						await send(mail.payload(brand, email, "Verify your employee account", [["Confirm your email", ["Open this secure confirmation link: " + link, "After verification, open Dosely and choose Activate invitation, using your original invitation code."]]], mailConfig), services.hash(link), mailConfig);
+						await send(mail.payload(brand, email, "Verify your employee account", [["Confirm your email", ["Open this secure confirmation link: " + link, "Verify your email and submit the original six-digit code before its 15-minute expiry. The owner must then approve your account."]]], mailConfig), services.hash(link), mailConfig);
 					} catch {
 						fail(503, "Account creation may have succeeded, but email delivery could not be confirmed. Use password recovery or contact the owner before retrying.");
 					}
 					return response(202, {
 						status: "success",
-						message: "Check your email to verify your account. Then activate your invitation."
+						message: "Check your email, verify it and submit your code within 15 minutes of issue. Then wait for owner approval."
 					});
 				}
 				if (path === "/api/enrollment/activate" && req.method === "POST") {
 					const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "", code = typeof body.code === "string" ? body.code.trim() : "";
-					if (!mail.validEmail(email) || !passwordValid(body.password) || !/^[a-f0-9]{64}$/i.test(code)) fail(400, "Enter the invited email, password and code.");
+					if (!mail.validEmail(email) || !passwordValid(body.password) || !/^\d{6}$/.test(code)) fail(400, "Enter the invited email, password and code.");
 					if (!await services.limit(driver, "activate:" + services.hash(email), 8, 15)) fail(429, "Too many attempts. Wait before trying again.");
-					const result = await auth.activate(email, body.password, services.hash(code.toLowerCase()));
+					const result = await auth.activate(email, body.password, services.inviteHash(email, code, inviteSecret));
 					if (!result) fail(403, "Invalid or expired invitation, password, or unverified email.");
-					const active = await execute(driver, result.userId, {
-						method: "GET",
-						path: "/api/auth/me"
-					});
-					if (active.status !== 200) fail(403, "This account is not active in the designated pharmacy.");
-					return response(200, {
+					if (result.status !== "awaiting_approval") fail(403, "Invitation could not be submitted for approval.");
+					return response(202, {
 						status: "success",
-						message: "Invitation accepted. Sign in to Dosely.",
-						employeeId: active.body.user.employeeId
+						message: "Request submitted. Your pharmacy owner must approve your account before you can sign in."
 					});
 				}
 				const accessToken = token(req);
@@ -2937,6 +2965,7 @@ var require_http = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 					query,
 					body,
 					verifiedOwnerId,
+					inviteSecret,
 					mailConfig
 				});
 				if (path === "/api/auth/me" && result.status === 403) return err(401, "This account is not an active member of the pharmacy.");
@@ -2951,7 +2980,7 @@ var require_http = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 						await send(mail.payload(brand, b.invitedEmail, "Employee invitation", [["Join your pharmacy", [
 							"Open " + publicOrigin + " and select Join as employee.",
 							"Invitation code: " + b.invitationCode,
-							"This code expires in seven days. Keep it private."
+							"This code expires in 15 minutes. Verify your email and submit the code before it expires. Your owner must approve your account. Keep the code private."
 						]]], mailConfig), services.hash("invite:" + ws + ":" + b.invitationId), mailConfig);
 						b.message += " Email accepted by provider.";
 					} catch {

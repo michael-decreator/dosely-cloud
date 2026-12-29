@@ -14,8 +14,9 @@ beforeEach(()=>{
   if(url==="/api/cloud-health")return json({status:"success"});
   if(url.startsWith("/api/alerts?")){
    const kind=new URLSearchParams(url.split("?")[1]).get("kind");
-   return json({counts,kind,today:"2026-12-26",until:"2027-01-09",refundSince:"2026-12-13",page:1,pages:1,rows:!counts[kind]?[]:kind==="expiry"?[{id:"j",name:"Ibuprofen",sku:"DS-002",category:"Medicine",expiry:"2027-01-09",quantity:5}]:kind==="stock"?[{id:"i",name:"Paracetamol",sku:"DS-001",category:"Medicine",quantity:0}]:[{id:"r",invoice:"INV-001",actor_name:"Test Manager",actor_employee_id:"EMP2",created_at:"2026-12-26T10:00:00Z"}]});
+   return json({counts,kind,today:"2026-12-26",until:"2027-01-09",refundSince:"2026-12-13",page:1,pages:1,rows:!counts[kind]?[]:kind==="expiry"?[{id:"j",name:"Ibuprofen",sku:"DS-002",category:"Medicine",expiry:"2027-01-09",quantity:5}]:kind==="approvals"?[{id:"invite",name:"Waiting Staff",email:"join@example.test",role:"staff",requested_at:"2026-12-26T10:00:00Z"}]:kind==="stock"?[{id:"i",name:"Paracetamol",sku:"DS-001",category:"Medicine",quantity:0}]:[{id:"r",invoice:"INV-001",actor_name:"Test Manager",actor_employee_id:"EMP2",created_at:"2026-12-26T10:00:00Z"}]});
   }
+  if(url==="/api/employees")return json({snapshot:{employees:[],activity:[],invitations:[{id:"invite",fullName:"Waiting Staff",email:"join@example.test",role:"staff",status:"awaiting_approval",requestedAt:"2026-12-26T10:00:00Z"}]},refreshedAt:Date.now()});
   if(url==="/api/catalogue")return json({items:[item],products:[{id:"p",name:"Paracetamol",category_id:"c"}],categories:[{id:"c",name:"Medicine"}],preferences:{},currency:"GHS"});
   if(url.endsWith("/history"))return json({events:[]});
   return json({message:"Not found"},404);
@@ -26,6 +27,7 @@ test("staff can open the top-right alerts, see all three types and refresh witho
  const u=userEvent.setup();render(<App/>);
  await u.click(await screen.findByRole("button",{name:"Alerts, 3 active alerts"}));
  await screen.findByText("Expires in 14 days");
+ expect(screen.queryByRole("button",{name:/Employee approvals/})).toBeNull();
  await u.click(screen.getByRole("button",{name:/Out of stock 1/}));
  const stock=await screen.findByText("Restock needed");expect(stock.closest("tr").classList.contains("ds-stock-empty")).toBe(true);
  expect(screen.queryByRole("button",{name:"View product"})).toBeNull();
@@ -57,3 +59,14 @@ test("POS-style product search shows empty stock in red without changing selecti
 function stubFetch(fn){vi.stubGlobal("fetch",vi.fn((url,...args)=>fn(String(url).replace("https://example.supabase.co/functions/v1/dosely-api",""),...args)));}
 
 vi.mock("@supabase/supabase-js",()=>({createClient:()=>({auth:{getSession:async()=>({data:{session:{access_token:"synthetic-token-only-for-tests"}},error:null}),signOut:async()=>({error:null}),signInWithPassword:async()=>({error:null})}})}));
+
+test("owner bell includes approvals and opens the pending employee list",async()=>{
+ role="owner";counts={expiry:1,stock:1,refunds:1,approvals:1};
+ const u=userEvent.setup();render(<App/>);
+ await u.click(await screen.findByRole("button",{name:"Alerts, 4 active alerts"}));
+ await u.click(screen.getByRole("button",{name:/Employee approvals 1/}));
+ await screen.findByText("Waiting Staff");
+ await u.click(screen.getByRole("button",{name:"Review request"}));
+ await screen.findByRole("button",{name:"Approve Waiting Staff"});
+ expect(screen.getByRole("button",{name:"Pending approvals (1)"}).getAttribute("aria-current")).toBe("page");
+});

@@ -15,8 +15,9 @@ async function getAlerts(db,auth,q={},now=Date.now()){
  if(!auth?.workspace?.id||!auth?.user?.id||!auth?.membershipId)throw new CatalogueError(401,"Sign in first.");
  if(!["owner","manager","staff"].includes(auth.user.role))throw new CatalogueError(403,"Access denied.");
  const kind=q.kind??"summary",page=Number(q.page??1);
- if(!["summary","expiry","stock","refunds"].includes(kind)||!Number.isSafeInteger(page)||page<1||page>100000)
+ if(!["summary","expiry","stock","refunds","approvals"].includes(kind)||!Number.isSafeInteger(page)||page<1||page>100000)
   throw new CatalogueError(400,"Invalid alerts filter.");
+ if(kind==="approvals"&&auth.user.role!=="owner")throw new CatalogueError(403,"Owner required.");
  const w=auth.workspace.id,today=dateAt(now,0),until=dateAt(now,14),refundSince=dateAt(now,-13),tomorrow=dateAt(now,1);
  const stock=`WITH active AS (${active}) SELECT a.id,a.name,a.sku,a.category,0 AS quantity FROM active a
  JOIN catalogue_stock_movements m ON m.workspace_id=? AND m.item_id=a.id
@@ -35,6 +36,11 @@ async function getAlerts(db,auth,q={},now=Date.now()){
   refunds:{sql:refunds,args:[w,refundSince,tomorrow],order:"created_at DESC,id DESC"}
  };
  const counts=Object.fromEntries((await asyncMap(Object.entries(queries), async ([key,{sql,args}])=>[key,(await db.prepare("SELECT COUNT(*) n FROM ("+sql+")").get(...args)).n])));
+ if(auth.user.role==="owner"){
+  const {result}=await db.prepare("SELECT dosely_data.employee_approval_alerts(?::uuid,?) result").get(auth.user.id,kind==="approvals"?page:1);
+  counts.approvals=result.count;
+  if(kind==="approvals")return {counts,today,until,refundSince,kind,page:result.page,pages:result.pages,rows:result.rows};
+ }
  const pages=kind==="summary"?1:Math.max(1,Math.ceil(counts[kind]/PAGE_SIZE)),currentPage=Math.min(page,pages);
  const query=queries[kind];
  const rows=query?(await db.prepare("SELECT * FROM ("+query.sql+") ORDER BY "+query.order+" LIMIT ? OFFSET ?").all(...query.args,PAGE_SIZE,(currentPage-1)*PAGE_SIZE)):[];

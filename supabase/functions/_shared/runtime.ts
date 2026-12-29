@@ -50,8 +50,8 @@ const auth={
   if(error||!data.user?.email_confirmed_at)return null;
   try{
    const id=data.user.id;
-   await core.txWork(driver,async(d:any)=>d.prepare("SELECT dosely_data.activate_invited(?::uuid,?)").get(id,hash));
-   return {userId:id};
+   const result=await core.txWork(driver,async(d:any)=>d.prepare("SELECT dosely_data.activate_invited(?::uuid,?) result").get(id,hash));
+   return {userId:id,status:result?.result?.status};
   }catch(e:any){if(["42501","P0001","23505"].includes(e.code))return null;throw e;}
   finally{await c.auth.signOut({scope:"local"}).catch(()=>{});}
  }
@@ -64,5 +64,5 @@ const storage={
  async remove(name:string){const {error}=await bucket.remove([name]);if(error)throw error;}
 };
 const mailConfig=core.config({DOSELY_RESEND_API_KEY:env("DOSELY_RESEND_API_KEY"),DOSELY_MAIL_FROM:env("DOSELY_MAIL_FROM")});
-export const apiHandler=core.createHandler({driver,auth,origin:allowed,publicOrigin:origin,mailConfig,storage});
+export const apiHandler=core.createHandler({driver,auth,origin:allowed,publicOrigin:origin,mailConfig,storage,inviteSecret:env("DOSELY_INVITE_SECRET")});
 export const jobsHandler=core.createJobsHandler({driver,secret:env("DOSELY_JOB_SECRET"),mailConfig,storage:env("DOSELY_BACKUP_KEY")?storage:undefined,backupKey:env("DOSELY_BACKUP_KEY")});
