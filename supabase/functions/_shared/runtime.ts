@@ -40,6 +40,22 @@ const auth={
   try{return data.user.id===id&&!!data.user.email_confirmed_at;}
   finally{await c.auth.signOut({scope:"local"}).catch(()=>{});}
  },
+ async enrollmentIdentity(email:string,password:string){
+  const c=authClient(),{data,error}=await c.auth.signInWithPassword({email,password});
+  if(!error&&data.user?.email_confirmed_at){
+   try{return {id:data.user.id,verified:true,tokenHash:null};}
+   finally{await c.auth.signOut({scope:"local"}).catch(()=>{});}
+  }
+  const link=await admin.auth.admin.generateLink({type:"signup",email,password,options:{data:{dosely_owner_signup:false},redirectTo:origin}});
+  if(link.error||!link.data.user?.id||link.data.user.email_confirmed_at||!link.data.properties?.hashed_token)return null;
+  return {id:link.data.user.id,verified:false,tokenHash:link.data.properties.hashed_token};
+ },
+ async confirmEnrollment(tokenHash:string){
+  const c=authClient(),{data,error}=await c.auth.verifyOtp({token_hash:tokenHash,type:"email"});
+  if(error||!data.user?.email_confirmed_at)return null;
+  try{return data.user.id;}
+  finally{await c.auth.signOut({scope:"local"}).catch(()=>{});}
+ },
  async signupLink(email:string,password:string,brand:string,redirectTo:string){
   const {data,error}=await admin.auth.admin.generateLink({type:"signup",email,password,options:{data:{dosely_owner_signup:false,dosely_workspace_name:brand},redirectTo}});
   if(error)return null;

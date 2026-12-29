@@ -25,7 +25,7 @@ beforeEach(()=>{
 afterEach(()=>{cleanup();vi.unstubAllGlobals();});
 test("staff can open the top-right alerts, see all three types and refresh without inventory access",async()=>{
  const u=userEvent.setup();render(<App/>);
- await u.click(await screen.findByRole("button",{name:"Alerts, 3 active alerts"}));
+ await u.click(await screen.findByRole("button",{name:"Alerts, 3 unread alerts"}));
  await screen.findByText("Expires in 14 days");
  expect(screen.queryByRole("button",{name:/Employee approvals/})).toBeNull();
  await u.click(screen.getByRole("button",{name:/Out of stock 1/}));
@@ -35,12 +35,12 @@ test("staff can open the top-right alerts, see all three types and refresh witho
  await screen.findByText("INV-001");
  expect(screen.queryByRole("button",{name:"Inventory",exact:true})).toBeNull();
  counts={expiry:0,stock:0,refunds:0};await u.click(screen.getByRole("button",{name:"Refresh alerts"}));
- await screen.findByRole("button",{name:"Alerts, 0 active alerts"});
+ await screen.findByRole("button",{name:"Alerts, 0 unread alerts"});
  await screen.findByText("No refunds recorded in the last 14 calendar days.");
 });
 test("owner opens product from restock alert, whole inventory row is red",async()=>{
  role="owner";const u=userEvent.setup();render(<App/>);
- await u.click(await screen.findByRole("button",{name:"Alerts, 3 active alerts"}));
+ await u.click(await screen.findByRole("button",{name:"Alerts, 3 unread alerts"}));
  await u.click(screen.getByRole("button",{name:/Out of stock 1/}));
  await u.click(await screen.findByRole("button",{name:"View product"}));
  await screen.findByRole("heading",{name:"Product information"});
@@ -63,10 +63,29 @@ vi.mock("@supabase/supabase-js",()=>({createClient:()=>({auth:{getSession:async(
 test("owner bell includes approvals and opens the pending employee list",async()=>{
  role="owner";counts={expiry:1,stock:1,refunds:1,approvals:1};
  const u=userEvent.setup();render(<App/>);
- await u.click(await screen.findByRole("button",{name:"Alerts, 4 active alerts"}));
+ await u.click(await screen.findByRole("button",{name:"Alerts, 4 unread alerts"}));
  await u.click(screen.getByRole("button",{name:/Employee approvals 1/}));
  await screen.findByText("Waiting Staff");
  await u.click(screen.getByRole("button",{name:"Review request"}));
  await screen.findByRole("button",{name:"Approve Waiting Staff"});
  expect(screen.getByRole("button",{name:"Pending approvals (1)"}).getAttribute("aria-current")).toBe("page");
+});
+
+test("marking an approval alert read updates the bell without removing the request",async()=>{
+ const u=userEvent.setup();role="owner";counts={expiry:0,stock:0,refunds:0,approvals:1};let read=false;
+ stubFetch(vi.fn(async(url,options)=>{
+  if(url==="/api/auth/me")return json({user:{id:"u",fullName:"Test User",email:"user@example.test",role,employeeId:"EMP1"},workspace:{id:"w",name:"Test Pharmacy"},expiresAt:Date.now()+3600000});
+  if(url==="/api/cloud-health")return json({status:"success"});
+  if(url==="/api/alerts/read"){const data=JSON.parse(options.body);expect(data.key).toBe("invite");read=data.read;}
+  if(!url.startsWith("/api/alerts?")&&url!=="/api/alerts/read")return json({message:"Not found"},404);
+  const kind=url.startsWith("/api/alerts?")?new URLSearchParams(url.split("?")[1]).get("kind"):"approvals";
+  return json({counts,unreadCounts:{...counts,approvals:read?0:1},kind,today:"2026-12-26",page:1,pages:1,rows:kind==="approvals"?[{id:"invite",alert_key:"invite",name:"Verified Applicant",email:"join@example.test",role:"staff",requested_at:"2026-12-26T10:00:00Z",is_read:read}]:[]});
+ }));
+ render(<App/>);await u.click(await screen.findByRole("button",{name:"Alerts, 1 unread alerts"}));
+ await u.click(await screen.findByRole("button",{name:"Mark read"}));
+ await screen.findByRole("button",{name:"Alerts, 0 unread alerts"});
+ expect(screen.getByText("Verified Applicant")).toBeTruthy();
+ expect(screen.getByRole("button",{name:"Review request"})).toBeTruthy();
+ await u.click(await screen.findByRole("button",{name:"Mark unread"}));
+ await screen.findByRole("button",{name:"Alerts, 1 unread alerts"});
 });

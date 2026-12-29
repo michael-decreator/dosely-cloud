@@ -54,6 +54,7 @@ route("POST","/api/operations/customer-lookup",all,(d,a,r)=>ops.lookupCustomer(d
 route("GET","/api/operations/alerts",management,(d,a,r)=>ops.alerts(d,a,r.query));
 route("GET","/api/operations/reports",management,(d,a,r)=>ops.reports(d,a,r.query));
 route("GET","/api/alerts",all,(d,a,r)=>alerts.getAlerts(d,a,r.query));
+route("POST","/api/alerts/read",all,(d,a,r)=>alerts.markRead(d,a,r.body));
 route("GET","/api/shared/status",all,async(d,a)=>({mode:"cloud",role:a.user.role,permissions:await sec.access(d,a),revision:(await d.prepare("SELECT revision FROM workspace_revision WHERE workspace_id=?").get(a.workspace.id))?.revision||0,serverTime:new Date().toISOString(),currency:(await d.prepare("SELECT currency FROM workspace_settings WHERE workspace_id=?").get(a.workspace.id))?.currency||"GHS"}));
 route("GET","/api/shared/permissions",owner,async(d,a)=>({employees:await sec.directory(d,a),capabilities:sec.permissions}));
 route("GET","/api/shared/review",owner,(d,a)=>sec.review(d,a));
@@ -68,10 +69,10 @@ route("PUT","/api/profile",owner,(d,a,r)=>profile.saveProfile(d,a,r.body,r.verif
 route("GET","/api/auth/me",all,async(d,a)=>({user:a.user,workspace:a.workspace,membershipId:a.membershipId,mode:"cloud",permissions:await sec.access(d,a)}));
 route("GET","/api/cloud-health",all,async()=>({connected:true}));
 route("GET","/api/employees",owner,(d,a,r)=>services.employee(d,a,"list",{},r.verifiedOwnerId));
-for(const [endpoint,action] of [["refresh","list"],["invite","invite"],["update","update"],["cancel","cancel"],["approve","approve"]])route("POST","/api/employees/"+endpoint,owner,(d,a,r)=>{
+for(const [endpoint,action] of [["refresh","list"],["invite","invite"],["direct-invite","direct-invite"],["update","update"],["cancel","cancel"],["approve","approve"]])route("POST","/api/employees/"+endpoint,owner,(d,a,r)=>{
  if(r.verifiedOwnerId!==a.user.id)fail(403,"Confirm your current owner password.");
  return services.employee(d,a,action,r.body,r.verifiedOwnerId,r.inviteSecret);
-},endpoint==="invite"?201:200);
+},["invite","direct-invite"].includes(endpoint)?201:200);
 route("GET","/api/notifications",owner,(d,a,r)=>services.getSettings(d,a,r.mailConfig));
 route("PUT","/api/notifications/settings",owner,(d,a,r)=>services.saveSettings(d,a,r.body,r.verifiedOwnerId,r.mailConfig));
 route("POST","/api/notifications/send",owner,(d,a,r)=>services.manual(d,a,r.body,r.verifiedOwnerId,r.mailConfig),202);

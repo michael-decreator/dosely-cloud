@@ -6,7 +6,7 @@ const {CatalogueError}=require("./catalogue.cjs");
 const {autoBackup}=require("./cloudBackup.cjs");
 const LIMIT=128*1024;
 const fail=(status,message)=>{throw new CatalogueError(status,message);};
-const ownerConfirmation=(method,path)=>method==="PUT"&&(/^\/api\/shared\/permissions\/[^/]+$/.test(path)||path==="/api/notifications/settings"||path==="/api/profile")||method==="POST"&&(/^\/api\/employees\/(invite|update|cancel|refresh|approve)$/.test(path)||path==="/api/notifications/send"||path==="/api/backups/download");
+const ownerConfirmation=(method,path)=>method==="PUT"&&(/^\/api\/shared\/permissions\/[^/]+$/.test(path)||path==="/api/notifications/settings"||path==="/api/profile")||method==="POST"&&(/^\/api\/employees\/(invite|direct-invite|update|cancel|refresh|approve)$/.test(path)||path==="/api/notifications/send"||path==="/api/backups/download");
 async function parseBody(req){
  if(!req.body)return {};
  if(!/^application\/json(?:\s*;.*)?$/i.test(req.headers.get("content-type")||""))fail(415,"Expected JSON.");
@@ -36,6 +36,38 @@ function createHandler({driver,auth,origin,mailConfig=mail.config(),send=mail.se
   try{
    const body=req.method==="GET"?{}:await parseBody(req);
    const query=Object.fromEntries(url.searchParams);
+   const enrollmentResult=async id=>(await services.txWork(driver,d=>d.prepare("SELECT dosely_data.complete_enrollment(?::uuid) result").get(id))).result;
+   const registrationMessage=status=>status==="active"?"Email verified. Your account is active. You can sign in now.":status==="awaiting_approval"?"Email verified. Your request is waiting for owner approval.":status==="expired"?"Your invitation or request has expired. Ask the owner for a new invitation, or apply again as an employee.":"Email verified. No active application was found. Return to the signup page.";
+   if(path==="/api/enrollment/signup"&&req.method==="POST"){
+    const email=typeof body.email==="string"?body.email.trim().toLowerCase():"",name=typeof body.fullName==="string"?body.fullName.trim():"",phone=typeof body.phone==="string"?body.phone.trim():"";
+    const invite=body.invite??null,code=body.code??"";
+    if(!mail.validEmail(email)||!passwordValid(body.password)||name.length<2||name.length>120||!/^[+0-9() .-]{7,40}$/.test(phone)||phone.replace(/[^0-9]/g,"").length<7||phone.replace(/[^0-9]/g,"").length>15)fail(400,"Enter your full name, email, valid phone number and password.");
+    if(body.role!==undefined||invite!==null&&(typeof invite!=="string"||!/^[a-f0-9]{64}$/.test(invite))||typeof code!=="string"||(code!==""&&!/^\d{6}$/.test(code)))fail(400,"Invalid invitation details.");
+    if(!await services.limit(driver,"enroll-global",60,60)||!await services.limit(driver,"enroll-new:"+services.hash(email),5,15))fail(429,"Too many signup attempts. Wait before trying again.");
+    const inviteHash=invite?services.hash(invite):null,codeHash=invite&&code?services.inviteHash(email,code,inviteSecret):null;
+    const brand=(await services.txWork(driver,d=>d.prepare("SELECT dosely_data.enrollment_brand(?,?,?) brand").get(email,inviteHash,codeHash))).brand;
+    if(!brand)fail(400,"Invitation invalid, expired, or email/code does not match. Use the invitation emailed to you.");
+    if(!mailConfig.ready)fail(503,"Email delivery is not configured. Ask the owner.");
+    const identity=await auth.enrollmentIdentity(email,body.password);
+    if(!identity)fail(409,"Unable to create this account. If you already registered, use your existing password or reset it, then try again.");
+    let prepared;
+    try{prepared=(await services.txWork(driver,d=>d.prepare("SELECT dosely_data.prepare_enrollment(?::uuid,?,?,?,?) result").get(identity.id,name,phone,inviteHash,codeHash))).result;}
+    catch(e){if(["P0001","23505","42501"].includes(e.code))fail(409,"This account already has access or the invitation is no longer valid. Sign in or contact your owner.");throw e;}
+    if(identity.verified)return response(202,{status:"success",message:registrationMessage((await enrollmentResult(identity.id)).status)});
+    if(prepared.status==="awaiting_approval")return response(202,{status:"success",message:"Your application is already awaiting owner approval."});
+    if(!/^[A-Za-z0-9_-]{32,128}$/.test(identity.tokenHash||""))fail(503,"Unable to generate a verification link.");
+    const link=publicOrigin+"/#verify="+identity.tokenHash;
+    try{await send(mail.payload(brand,email,"Verify your Dosely email",[["Confirm your email",["Open this secure confirmation link: "+link,"Open Dosely and press Verify email to complete registration. If you did not request this account, ignore this email."]]],mailConfig),services.hash(link),mailConfig);}
+    catch{fail(503,"Email delivery could not be confirmed. Try signing up again later or contact the owner.");}
+    return response(202,{status:"success",message:"Check your inbox and spam folder. Open the newest verification email and select Verify email."});
+   }
+   if(path==="/api/enrollment/confirm"&&req.method==="POST"){
+    if(typeof body.tokenHash!=="string"||!/^[A-Za-z0-9_-]{32,128}$/.test(body.tokenHash))fail(400,"Invalid email verification link.");
+    if(!await services.limit(driver,"verify-global",120,60)||!await services.limit(driver,"verify:"+services.hash(body.tokenHash),5,15))fail(429,"Too many attempts. Try again later.");
+    const id=await auth.confirmEnrollment(body.tokenHash);
+    if(!id)fail(400,"This verification link is invalid, expired or already used. Try signing in, or register again to request a fresh link.");
+    return response(200,{status:"success",message:registrationMessage((await enrollmentResult(id)).status)});
+   }
    if(path==="/api/enrollment/register"&&req.method==="POST"){
     const email=typeof body.email==="string"?body.email.trim().toLowerCase():"",code=typeof body.code==="string"?body.code.trim():"";
     if(!mail.validEmail(email)||!passwordValid(body.password)||!/^\d{6}$/.test(code))fail(400,"Enter the invited email, a valid password and the six-digit code.");
@@ -63,6 +95,7 @@ function createHandler({driver,auth,origin,mailConfig=mail.config(),send=mail.se
    const accessToken=token(req);if(!accessToken)return err(401,"Sign in first.");
    const user=await auth.verify(accessToken);
    if(!user?.id||!user.email_confirmed_at||!user.email)return err(401,"Sign in with a verified email.");
+   if(path==="/api/employees/direct-invite"&&req.method==="POST"&&!mailConfig.ready)fail(503,"Email delivery is not configured.");
    let verifiedOwnerId;
    if(ownerConfirmation(req.method,path)){
     if(!passwordValid(body.password))fail(400,"Enter your current owner password.");
@@ -73,8 +106,22 @@ function createHandler({driver,auth,origin,mailConfig=mail.config(),send=mail.se
     verifiedOwnerId=user.id;
    }
    delete body.password;delete body.verifiedOwnerId;
-   const result=await execute(driver,user.id,{method:req.method,path,query,body,verifiedOwnerId,inviteSecret,mailConfig});
-   if(path==="/api/auth/me"&&result.status===403)return err(401,"This account is not an active member of the pharmacy.");
+   let result=await execute(driver,user.id,{method:req.method,path,query,body,verifiedOwnerId,inviteSecret,mailConfig});
+   if(path==="/api/auth/me"&&result.status===403){
+    // Recover if the email was verified but the enrollment completion request was interrupted.
+    const completed=await enrollmentResult(user.id);
+    if(completed.status==="active")result=await execute(driver,user.id,{method:"GET",path:"/api/auth/me"});
+    else return err(401,completed.status==="awaiting_approval"?"Your email is verified. Your account is waiting for owner approval.":"This account is not an active member of the pharmacy.");
+   }
+   if(path==="/api/employees/direct-invite"&&result.status===201){
+    const b=result.body,brand=(await execute(driver,user.id,{method:"GET",path:"/api/auth/me"})).body.workspace?.name||"Your pharmacy";
+    const link=publicOrigin+"/#invite="+b.privateToken+(b.invitedRole==="owner"?"&owner=1":"");
+    try{
+     await send(mail.payload(brand,b.invitedEmail,"Your private Dosely invitation",[["Create your account",["Open this private signup link: "+link,"Register using the exact email address receiving this message. Your assigned role: "+b.invitedRole+".",b.invitedRole==="owner"?"Ask the inviting owner for the separate six-digit verification code. Complete email verification within 15 minutes.":"Complete signup and email verification within 24 hours. No further approval is needed."]]],mailConfig),services.hash("direct:"+b.invitationId),mailConfig);
+     b.message="Invitation sent. The recipient must use the emailed link.";
+    }catch{b.warning="Invitation created but email delivery was not confirmed. Cancel it and send a new invitation.";}
+    delete b.privateToken;delete b.invitedEmail;delete b.invitedRole;
+   }
    if(path==="/api/employees/invite"&&result.status===201&&result.body.invitationCode){
     const b=result.body;
     if(mailConfig.ready)try{

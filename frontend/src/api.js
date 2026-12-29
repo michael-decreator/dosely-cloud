@@ -53,7 +53,7 @@ export async function getSession(options){
   if(!data.user?.id||!data.workspace?.id)throw new ApiError("Incomplete cloud session.");
   return data;
  }catch(e){
-  if(e.status===401){try{await cloudAuth().auth.signOut({scope:"local"});}catch{}return null;}
+  if(e.status===401){try{await cloudAuth().auth.signOut({scope:"local"});}catch{}if(options?.throwInactive)throw e;return null;}
   throw e;
  }
 }

@@ -11,10 +11,12 @@ class MailError extends Error{
  constructor(code,retry=false){super(code);this.code=code;this.retry=retry;}
 }
 function mailRow(value){
- const prefix="Open this secure confirmation link: ";
+ const invitePrefix="Open this private signup link: ";
+ const isInvite=typeof value==="string"&&value.startsWith(invitePrefix);
+ const prefix=isInvite?invitePrefix:"Open this secure confirmation link: ";
  if(typeof value==="string"&&value.startsWith(prefix)){
   const url=value.slice(prefix.length);
-  if(/^https:\/\/[^\s<>]+$/.test(url))return '<a href="'+escape(url)+'" style="display:inline-block;padding:12px 18px;background:#0b7467;color:white;text-decoration:none;border-radius:8px">Verify email</a>';
+  if(/^https:\/\/[^\s<>]+$/.test(url))return '<a href="'+escape(url)+'" style="display:inline-block;padding:12px 18px;background:#0b7467;color:white;text-decoration:none;border-radius:8px">'+(isInvite?"Create account":"Verify email")+'</a>';
  }
  return escape(value);
 }

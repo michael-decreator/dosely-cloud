@@ -14,7 +14,7 @@ const approvalGroup={kind:"approvals",label:"Employee approvals",icon:"bell",det
 
 export function useAlerts({active,revision,scope}){
  const [kind,setKind]=useState("expiry"),[page,setPage]=useState(1),[refresh,setRefresh]=useState(0);
- const [response,setResponse]=useState(null),[failure,setFailure]=useState(null);
+ const [response,setResponse]=useState(null),[failure,setFailure]=useState(null),[updating,setUpdating]=useState(false),[updateError,setUpdateError]=useState("");
  const requestKind=active?kind:"summary",requestPage=active?page:1;
  const key=scope+":"+requestKind+":"+requestPage;
  useEffect(()=>{
@@ -35,13 +35,20 @@ export function useAlerts({active,revision,scope}){
  },[scope,key,revision,refresh,requestKind,requestPage]);
  const recent=response?.scope===scope?response.result:null;
  const failed=failure?.scope===scope&&failure?.key===key?failure.message:"";
- return {data:response?.key===key&&!failed?response.result:null,counts:failed?null:recent?.counts??null,error:failed,kind,page,
+ async function mark(row){
+  if(updating)return;
+  setUpdating(true);setUpdateError("");
+  try{const result=await api("/api/alerts/read",{method:"POST",body:{kind, page:recent?.page||page,key:row.alert_key,read:!row.is_read}});setResponse({scope,key,result});setRefresh(v=>v+1);}
+  catch(e){setUpdateError(e.message);}finally{setUpdating(false);}
+ }
+ return {mark,updating,updateError,unreadCounts:recent?.unreadCounts,data:response?.key===key&&!failed?response.result:null,counts:failed?null:recent?.counts??null,error:failed,kind,page,
   setKind:k=>{setKind(k);setPage(1);},setPage,reload:()=>setRefresh(v=>v+1)};
 }
 
 export function AlertButton({alerts,active,onClick}){
- const total=alerts.counts?Object.values(alerts.counts).reduce((n,x)=>n+x,0):null;
- return <button type="button" className={"ds-alert-button"+(active?" is-active":"")} aria-label={total===null?"Alerts":`Alerts, ${total} active alerts`} aria-current={active?"page":undefined} title={alerts.error?"Alerts could not be refreshed":"Open alerts"} onClick={onClick}>
+ const tally=alerts.unreadCounts||alerts.counts;
+ const total=tally?Object.values(tally).reduce((n,x)=>n+x,0):null;
+ return <button type="button" className={"ds-alert-button"+(active?" is-active":"")} aria-label={total===null?"Alerts":`Alerts, ${total} unread alerts`} aria-current={active?"page":undefined} title={alerts.error?"Alerts could not be refreshed":"Open alerts"} onClick={onClick}>
   <Icon name="bell" size={20}/><span>Alerts</span>{total!==null?<span className={"ds-alert-count"+(total?" has-alerts":"")}>{total>99?"99+":total}</span>:alerts.error?<span className="ds-alert-count has-alerts">!</span>:null}
  </button>;
 }
@@ -49,15 +56,17 @@ const dateTime=v=>new Date(v).toLocaleString(undefined,{timeZone:"Africa/Accra",
 export default function Alerts({alerts,navigate,canInventory}){
  const {data,counts,error,kind,setKind,setPage,reload}=alerts;
  const visibleGroups=counts?.approvals!==undefined||kind==="approvals"?[...groups,approvalGroup]:groups;
+ const readCell=row=><td>{row.alert_key&&alerts.mark&&<button className="text-link" type="button" disabled={alerts.updating} onClick={()=>alerts.mark(row)}>{row.is_read?"Mark unread":"Mark read"}</button>}</td>;
  const group=visibleGroups.find(g=>g.kind===kind)||groups[0];
  return <section className="ds-alerts-page">
    <div className="ds-alerts-heading"><div><h1>Alerts</h1><p className="muted">Stock, refund and account activity for your business.</p></div><button type="button" className="secondary-button" onClick={reload}>Refresh alerts</button></div>
-   <div className="ds-alerts-groups" aria-label="Alert types">{visibleGroups.map(g=><button key={g.kind} type="button" className={"panel ds-alert-summary "+g.kind+(kind===g.kind?" selected":"")} aria-pressed={kind===g.kind} onClick={()=>setKind(g.kind)}><span className="ds-alert-summary-icon"><Icon name={g.icon} size={20}/></span><span>{g.label}</span><strong>{counts?.[g.kind]??"—"}</strong><small>{g.detail}</small></button>)}</div>
+   <div className="ds-alerts-groups" aria-label="Alert types">{visibleGroups.map(g=><button key={g.kind} type="button" className={"panel ds-alert-summary "+g.kind+(kind===g.kind?" selected":"")} aria-pressed={kind===g.kind} onClick={()=>setKind(g.kind)}><span className="ds-alert-summary-icon"><Icon name={g.icon} size={20}/></span><span>{g.label}</span><strong>{counts?.[g.kind]??"—"}</strong>{alerts.unreadCounts&&<small>{alerts.unreadCounts[g.kind]??0} unread</small>}<small>{g.detail}</small></button>)}</div>
    <section className="panel ds-alert-list">
     <div className="ds-alert-list-heading"><div><h2>{group.label}</h2><p className="muted">{kind==="expiry"?"Check printed dates before issuing medicines. Do not sell expired stock.":group.detail}</p></div></div>
+    {alerts.updateError&&<div className="notice notice-error" role="alert">{alerts.updateError}</div>}
     {error?<div className="notice notice-error" role="alert">Unable to load alerts. {error} <button type="button" className="text-link" onClick={reload}>Retry</button></div>:!data?<p className="muted" role="status">Loading alerts…</p>:!data.rows.length?<div className="ds-alert-empty"><Icon name="check" size={28}/><p>{group.empty}</p></div>:<>
-    <div className="ds-alert-table-scroll"><table className="biz-table ds-alert-table"><thead><tr>{kind==="approvals"?<><th>Employee</th><th>Role</th><th>Requested (GMT)</th><th>Action</th></>:kind==="refunds"?<><th>Receipt</th><th>Recorded by</th><th>Date & time (GMT)</th><th>Status</th></>:<><th>Product</th><th>Category</th><th>{kind==="stock"?"Quantity":"Units remaining"}</th>{kind==="expiry"&&<th>Expiry date</th>}<th>Status</th>{canInventory&&<th>Product details</th>}</>}</tr></thead><tbody>
-    {data.rows.map(row=>kind==="approvals"?<tr key={row.id}><td><strong>{row.name}</strong><small>{row.email}</small></td><td>{row.role==="manager"?"Manager":"Staff"}</td><td>{dateTime(row.requested_at)}</td><td><button className="text-link" type="button" onClick={()=>navigate("employees","pending")}>Review request</button></td></tr>:kind==="refunds"?<tr key={row.id}><td><strong>{row.invoice}</strong></td><td>{row.actor_name}<small>{row.actor_employee_id}</small></td><td>{dateTime(row.created_at)}</td><td><span className="ds-alert-tag refund">Refund recorded</span>{!!row.stock_returned&&<small>Stock restored</small>}</td></tr>:<tr key={row.id+":"+(row.expiry||"stock")} className={kind==="stock"?"ds-stock-empty":row.expiry<=data.today?"ds-expired-row":""}><td><strong>{row.name}</strong><small>{row.sku}</small></td><td>{row.category}</td><td><strong>{row.quantity}</strong></td>{kind==="expiry"&&<td>{printDate(row.expiry)}</td>}<td><span className={"ds-alert-tag "+(kind==="stock"||row.expiry<=data.today?"danger":"warning")}>{kind==="stock"?"Restock needed":row.expiry<=data.today?"Expired":`Expires in ${Math.round((Date.parse(row.expiry)-Date.parse(data.today))/86400000)} days`}</span></td>{canInventory&&<td><button className="text-link" type="button" onClick={()=>navigate("inventory",row.id)}>View product</button></td>}</tr>)}
+    <div className="ds-alert-table-scroll"><table className="biz-table ds-alert-table"><thead><tr>{kind==="approvals"?<><th>Employee</th><th>Role</th><th>Requested (GMT)</th><th>Action</th></>:kind==="refunds"?<><th>Receipt</th><th>Recorded by</th><th>Date & time (GMT)</th><th>Status</th></>:<><th>Product</th><th>Category</th><th>{kind==="stock"?"Quantity":"Units remaining"}</th>{kind==="expiry"&&<th>Expiry date</th>}<th>Status</th>{canInventory&&<th>Product details</th>}</>}{alerts.mark&&<th>Read status</th>}</tr></thead><tbody>
+    {data.rows.map(row=>kind==="approvals"?<tr key={row.id}><td><strong>{row.name}</strong><small>{row.email}</small>{row.phone&&<small>{row.phone}</small>}</td><td>{row.role==="manager"?"Manager":"Staff"}</td><td>{dateTime(row.requested_at)}</td><td><button className="text-link" type="button" onClick={()=>navigate("employees","pending")}>Review request</button></td>{alerts.mark&&readCell(row)}</tr>:kind==="refunds"?<tr key={row.id}><td><strong>{row.invoice}</strong></td><td>{row.actor_name}<small>{row.actor_employee_id}</small></td><td>{dateTime(row.created_at)}</td><td><span className="ds-alert-tag refund">Refund recorded</span>{!!row.stock_returned&&<small>Stock restored</small>}</td>{alerts.mark&&readCell(row)}</tr>:<tr key={row.id+":"+(row.expiry||"stock")} className={kind==="stock"?"ds-stock-empty":row.expiry<=data.today?"ds-expired-row":""}><td><strong>{row.name}</strong><small>{row.sku}</small></td><td>{row.category}</td><td><strong>{row.quantity}</strong></td>{kind==="expiry"&&<td>{printDate(row.expiry)}</td>}<td><span className={"ds-alert-tag "+(kind==="stock"||row.expiry<=data.today?"danger":"warning")}>{kind==="stock"?"Restock needed":row.expiry<=data.today?"Expired":`Expires in ${Math.round((Date.parse(row.expiry)-Date.parse(data.today))/86400000)} days`}</span></td>{canInventory&&<td><button className="text-link" type="button" onClick={()=>navigate("inventory",row.id)}>View product</button></td>}{alerts.mark&&readCell(row)}</tr>)}
     </tbody></table></div>
     <div className="ds-alert-pagination"><button type="button" className="secondary-button" disabled={data.page<=1} onClick={()=>setPage(data.page-1)}>← Previous</button><span>Page {data.page} of {data.pages}</span><button type="button" className="secondary-button" disabled={data.page>=data.pages} onClick={()=>setPage(data.page+1)}>Next →</button></div></>}
    </section>

@@ -412,3 +412,78 @@ test("expired codes cannot create requests and rejecting a verified request bloc
  assert.equal((await execute(driver,uid,{method:"GET",path:"/api/auth/me"})).status,403);
  assert.equal((await ok("owner","GET","alerts")).counts.approvals,0);
 });
+
+test("public email verification waits for approval; private invitations grant only assigned role, and owner codes stay private",async()=>{
+ const {createHandler}=require("../cloud-core/http.cjs"),svc=require("../cloud-core/cloudServices.cjs");
+ await db.query("DELETE FROM dosely_data.confirmation_limits WHERE scope=$1",["confirm:"+u.owner]);
+ const password="Correct-password-12345",secret="ab".repeat(32),origin="https://dosely.dev",sent=[],identities=new Map(),links=new Map();
+ const auth={
+  verify:async()=>({id:u.owner,email:"owner@example.invalid",email_confirmed_at:new Date().toISOString()}),
+  reauthenticate:async()=>true,
+  enrollmentIdentity:async(email)=>{
+   let id=identities.get(email);if(!id){id=randomUUID();identities.set(email,id);await db.query("INSERT INTO auth.users(id,email) VALUES($1,$2)",[id,email]);}
+   const tokenHash=svc.hash(email+randomUUID());links.set(tokenHash,id);return {id,tokenHash,verified:false};
+  },
+  confirmEnrollment:async key=>{const id=links.get(key);if(!id)return null;links.delete(key);await db.query("UPDATE auth.users SET email_confirmed_at=now() WHERE id=$1",[id]);return id;}
+ };
+ const handler=createHandler({driver,auth,origin,publicOrigin:origin,inviteSecret:secret,mailConfig:{ready:true,from:"reports@dosely.dev"},send:async p=>{sent.push(p);return "sent";}});
+ const call=async(path,body,owner=false)=>{
+  const r=await handler(new Request(origin+"/api/"+path,{method:"POST",headers:{"content-type":"application/json",...(owner?{authorization:"Bearer "+"x".repeat(32)}:{})},body:JSON.stringify(body)}));
+  return {status:r.status,body:await r.json()};
+ };
+ const payload=email=>({email,password,fullName:"New Person",phone:"+233201234567"});
+ const verification=()=>sent.at(-1).text.match(/https:\/\/dosely\.dev\/#verify=([a-f0-9]{64})/)[1];
+ const invite=()=>sent.at(-1).text.match(/https:\/\/dosely\.dev\/#invite=([a-f0-9]{64})/)[1];
+ const applicant="public-new@example.invalid";
+ assert.equal((await call("enrollment/signup",{...payload(applicant),role:"owner"})).status,400);
+ assert.equal((await call("enrollment/signup",payload(applicant))).status,202);
+ const applicantId=identities.get(applicant);
+ assert.equal((await execute(driver,applicantId,{method:"GET",path:"/api/auth/me"})).status,403);
+ assert.equal((await ok("owner","GET","alerts")).counts.approvals,0);
+ const verified=await call("enrollment/confirm",{tokenHash:verification()});assert.equal(verified.status,200);assert.match(verified.body.message,/waiting for owner approval/);
+ assert.equal((await execute(driver,applicantId,{method:"GET",path:"/api/auth/me"})).status,403);
+ const pending=await ok("owner","GET","alerts",{},{kind:"approvals"});const row=pending.rows.find(x=>x.email===applicant);assert.equal(row.phone,"+233201234567");
+ const read=await ok("owner","POST","alerts/read",{kind:"approvals",page:1,key:row.alert_key,read:true});
+ assert.equal(read.unreadCounts.approvals,0);assert.equal(read.counts.approvals,1);
+ assert.equal((await ok("owner","GET","employees")).snapshot.invitations.find(x=>x.id===row.id).status,"awaiting_approval");
+ assert.equal((await call("employees/approve",{password,targetId:row.id,role:"owner"},true)).status,400);
+ assert.equal((await call("employees/approve",{password,targetId:row.id,role:"manager"},true)).status,200);
+ assert.equal((await execute(driver,applicantId,{method:"GET",path:"/api/auth/me"})).body.user.role,"manager");
+ const staffEmail="direct-new@example.invalid";
+ const staffInvite=await call("employees/direct-invite",{password,email:staffEmail,role:"staff"},true);
+ assert.equal(staffInvite.status,201);assert.equal(staffInvite.body.invitationCode,undefined);assert.equal(staffInvite.body.privateToken,undefined);
+ const token=invite();
+ assert.equal((await call("enrollment/signup",{...payload("different@example.invalid"),invite:token})).status,400);
+ assert.equal((await call("enrollment/signup",{...payload(staffEmail),invite:token})).status,202);
+ const staffId=identities.get(staffEmail);assert.equal((await execute(driver,staffId,{method:"GET",path:"/api/auth/me"})).status,403);
+ assert.equal((await call("enrollment/confirm",{tokenHash:verification()})).status,200);
+ assert.equal((await execute(driver,staffId,{method:"GET",path:"/api/auth/me"})).body.user.role,"staff");
+ assert.equal((await ok("owner","GET","alerts")).counts.approvals,0);
+ const ownerEmail="coowner-new@example.invalid";
+ const ownerInvite=await call("employees/direct-invite",{password,email:ownerEmail,role:"owner"},true);
+ assert.equal(ownerInvite.status,201);assert.match(ownerInvite.body.invitationCode,/^\d{6}$/);assert.ok(!sent.at(-1).text.includes("Invitation code:"));assert.ok(!sent.at(-1).text.includes("code: "+ownerInvite.body.invitationCode));
+ const ownerToken=invite();
+ assert.equal((await call("enrollment/signup",{...payload(ownerEmail),invite:ownerToken})).status,400);
+ const wrong=ownerInvite.body.invitationCode==="000000"?"111111":"000000";
+ assert.equal((await call("enrollment/signup",{...payload(ownerEmail),invite:ownerToken,code:wrong})).status,400);
+ assert.equal((await call("enrollment/signup",{...payload(ownerEmail),invite:ownerToken,code:ownerInvite.body.invitationCode})).status,202);
+ const id=identities.get(ownerEmail);
+ assert.equal((await call("enrollment/confirm",{tokenHash:verification()})).status,200);
+ assert.equal((await execute(driver,id,{method:"GET",path:"/api/auth/me"})).body.user.role,"owner");
+ assert.equal((await execute(driver,id,{method:"GET",path:"/api/employees"})).status,200);
+ const expiredEmail="expired-owner@example.invalid";
+ const exp=await call("employees/direct-invite",{password,email:expiredEmail,role:"owner"},true);
+ assert.equal(exp.status,201);const expiredToken=invite();
+ await db.query("UPDATE dosely_private.employee_invitations SET expires_at=now()-interval '1 minute' WHERE email=$1",[expiredEmail]);
+ assert.equal((await call("enrollment/signup",{...payload(expiredEmail),invite:expiredToken,code:exp.body.invitationCode})).status,400);
+ assert.equal(identities.has(expiredEmail),false);
+ await reject("staff","POST","alerts/read",{kind:"approvals",page:1,key:row.alert_key,read:true});
+ const stock=await ok("owner","GET","alerts",{},{kind:"stock"});
+ const stockRow=stock.rows[0];assert.ok(stockRow);
+ const seen=await ok("owner","POST","alerts/read",{kind:"stock",page:1,key:stockRow.alert_key,read:true});
+ assert.equal(seen.rows.find(x=>x.alert_key===stockRow.alert_key).is_read,true);
+ const coowner=await execute(driver,id,{method:"GET",path:"/api/alerts",query:{kind:"stock"}});
+ assert.equal(coowner.body.rows.find(x=>x.alert_key===stockRow.alert_key).is_read,false);
+ const unread=await ok("owner","POST","alerts/read",{kind:"stock",page:1,key:stockRow.alert_key,read:false});
+ assert.equal(unread.rows.find(x=>x.alert_key===stockRow.alert_key).is_read,false);
+});

@@ -20,10 +20,10 @@ beforeEach(()=>{
       case "/api/cloud-health":return json({status:"success"});
       case "/api/employees":return json({status:"success",snapshot:null,refreshedAt:null});
       case "/api/employees/refresh":return json({status:"success",snapshot,refreshedAt:Date.now(),message:"Employee directory refreshed."});
-      case "/api/employees/invite":{
+      case "/api/employees/direct-invite":{
         expect(data.reason).toBeUndefined();
-        snapshot={...snapshot,invitations:[{id:"i",employeeId:"EMP003",fullName:data.fullName,email:data.email,role:data.role,status:"pending",expiresAt:new Date(Date.now()+500000).toISOString()}]};
-        return json({status:"success",snapshot,refreshedAt:Date.now(),message:"Invitation created.",invitationCode:code},201);
+        snapshot={...snapshot,invitations:[{id:"i",employeeId:"EMP003",fullName:data.email,email:data.email,role:data.role,status:"pending",expiresAt:new Date(Date.now()+500000).toISOString()}]};
+        return json({status:"success",snapshot,refreshedAt:Date.now(),message:"Invitation created.",...(data.role==="owner"?{invitationCode:code}:{})},201);
       }
       case "/api/employees/approve":{
         expect(data.reason).toBeUndefined();expect(data.targetId).toBe("i");expect(data.password).toBe(pw);
@@ -34,7 +34,8 @@ beforeEach(()=>{
         snapshot={...snapshot,employees:[owner,{...staff,role:data.role,status:data.status,fullName:data.fullName}],activity:[{id:"a",targetName:data.fullName,targetEmployeeId:"EMP002",action:"employee_updated",actorName:owner.fullName,actorEmployeeId:"EMP001",actorRole:"owner",reason:data.reason,before:{role:"staff",status:"active"},after:{role:data.role,status:data.status},createdAt:new Date().toISOString()}]};
         return json({status:"success",snapshot,refreshedAt:Date.now(),message:"Employee updated."});
       }
-      case "/api/enrollment/register":return json({status:"success",message:"Verify email, then submit for approval."},202);
+      case "/api/enrollment/signup":expect(data.phone).toBeTruthy();expect(data.role).toBeUndefined();return json({status:"success",message:"Check your inbox to verify your email."},202);
+      case "/api/enrollment/confirm":return json({status:"success",message:"Email verified. Your request is waiting for owner approval."});
       case "/api/enrollment/activate":return json({status:"success",message:"Request submitted. Your pharmacy owner must approve your account before you can sign in."});
       default:return json({message:"Not found"},404);
     }
@@ -56,14 +57,14 @@ test("owner refreshes directory, filters, creates invitation and receives code",
  await u.selectOptions(screen.getByLabelText("Filter by role"),"staff");
  expect(screen.queryByText("owner@example.test")).toBeNull();
  await u.click(screen.getByRole("button",{name:"Add employee"}));
- await u.type(screen.getByLabelText("Full name"),"New Employee");
- await u.type(screen.getByLabelText("Employee email"),"new@example.test");
+ await u.type(screen.getByLabelText("Invited email"),"new@example.test");
+ await u.selectOptions(screen.getByLabelText("Role"),"owner");
  expect(screen.queryByLabelText("Reason for change")).toBeNull();
  await u.type(screen.getByLabelText("Your owner password"),pw);
  await u.click(screen.getByRole("button",{name:"Invite employee",exact:true}));
- await screen.findByRole("heading",{name:"Invitation created"});
- expect(screen.getByLabelText("Invitation code").value).toBe(code);
- expect(screen.getByText("New Employee")).toBeTruthy();
+ await screen.findByRole("heading",{name:"Owner verification code"});
+ expect(screen.getByLabelText("Owner verification code").value).toBe(code);
+ expect(screen.getAllByText("new@example.test").length).toBeGreaterThan(0);
 });
 test("owner edits employee then views activity reason",async()=>{
  const u=userEvent.setup();await openEmployees(u);
@@ -77,20 +78,18 @@ test("owner edits employee then views activity reason",async()=>{
  await u.click(screen.getAllByRole("button",{name:"Activity log",exact:true}).at(-1));
  await screen.findByText("Changed access",{exact:false});
 });
-test("employee registration and activation form submit separately",async()=>{
+test("public signup asks for name and phone, but not invitation code",async()=>{
  active=false;const u=userEvent.setup();render(<App/>);
  await screen.findByRole("heading",{name:"Sign in to Dosely"});
  await u.click(screen.getByRole("button",{name:"Join as employee"}));
  await u.type(screen.getByLabelText("Email address"),"staff@example.test");
- await u.type(screen.getByLabelText("Invitation code"),code);
+ expect(screen.queryByLabelText("Invitation code")).toBeNull();
+ await u.type(screen.getByLabelText("Your full name"),"New Employee");
+ await u.type(screen.getByLabelText("Phone number"),"+233201234567");
  await u.type(screen.getByLabelText("Password",{exact:true}),pw);
  await u.type(screen.getByLabelText("Confirm password"),pw);
  await u.click(screen.getByRole("button",{name:"Create employee account"}));
- await screen.findByRole("heading",{name:"Submit for approval"});
- await u.type(screen.getByLabelText("Invitation code"),code);
- await u.type(screen.getByLabelText("Password",{exact:true}),pw);
- await u.click(screen.getByRole("button",{name:"Submit for approval",exact:true}));
- await screen.findByText("Request submitted. Your pharmacy owner must approve your account before you can sign in.");
+ await screen.findByText("Check your inbox to verify your email.");
 });
 test("manager cannot navigate to owner employee or activity page",async()=>{
  role="manager";render(<App/>);await screen.findByRole("heading",{name:"Welcome, Test."});
@@ -113,4 +112,21 @@ test("pending approval tab shows verified employee after code expiry and owner c
  await u.click(screen.getByRole("button",{name:"Approve employee",exact:true}));
  await screen.findByText("Employee approved. They can now sign in.");
  expect(screen.getByRole("button",{name:"Pending approvals (0)"})).toBeTruthy();
+});
+
+test("private owner link asks for separate code and confirms signup",async()=>{
+ active=false;window.location.hash="#invite="+"a".repeat(64)+"&owner=1";
+ try{const u=userEvent.setup();render(<App/>);await screen.findByRole("heading",{name:"Create owner account"});
+  await u.type(screen.getByLabelText("Your full name"),"Invited Owner");await u.type(screen.getByLabelText("Phone number"),"+233201234567");
+  await u.type(screen.getByLabelText("Email address"),"coowner@example.test");await u.type(screen.getByLabelText("Owner verification code"),code);
+  await u.type(screen.getByLabelText("Password",{exact:true}),pw);await u.type(screen.getByLabelText("Confirm password"),pw);
+  await u.click(screen.getByRole("button",{name:"Create account"}));await screen.findByText("Check your inbox to verify your email.");
+ }finally{window.location.hash="";}
+});
+test("email link opens a confirmation page without needing passwords",async()=>{
+ active=false;window.location.hash="#verify="+"b".repeat(64);
+ try{const u=userEvent.setup();render(<App/>);await screen.findByRole("heading",{name:"Verify your email"});
+  expect(screen.queryByLabelText("Password",{exact:true})).toBeNull();
+  await u.click(screen.getByRole("button",{name:"Verify email",exact:true}));await screen.findByText("Email verified. Your request is waiting for owner approval.");
+ }finally{window.location.hash="";}
 });

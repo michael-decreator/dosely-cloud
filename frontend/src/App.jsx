@@ -59,7 +59,9 @@ function Field({ label, ...props }) {
 }
 
 function AuthPage({ onLogin }) {
-  const [mode, setMode] = useState("login");
+  const [link] = useState(()=>new URLSearchParams(window.location.hash.slice(1)));
+  const invite=link.get("invite"), verification=link.get("verify"), ownerInvite=link.get("owner")==="1";
+  const [mode, setMode] = useState(()=>verification?"verify":invite?"private-register":"login");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -82,11 +84,11 @@ function AuthPage({ onLogin }) {
     const address = email.trim();
     const password = String(form.get("password") || "");
 
-    if (mode !== "forgot") {
+    if (!["forgot","verify"].includes(mode)) {
       const problem = passwordError(password);
       if (problem) { setError(problem); return; }
     }
-    if (["register","employee-register"].includes(mode) && password !== form.get("confirmPassword")) {
+    if (["private-register","employee-register"].includes(mode) && password !== form.get("confirmPassword")) {
       setError("The passwords do not match.");
       return;
     }
@@ -96,17 +98,22 @@ function AuthPage({ onLogin }) {
       if (mode === "login") {
         await api("/api/auth/login", { method: "POST", body: { email: address, password } });
         // Confirm cloud authorization, rather than trusting browser state.
-        const session = await getSession();
+        const session = await getSession({throwInactive:true});
         if (!session) throw new Error("Login was accepted but no session was established. Check your email verification and ask your owner whether they have approved your account.");
         onLogin(session);
-      } else if (mode === "employee-register" || mode === "employee-activate") {
-        const code = String(form.get("code") || "").trim();
-        const result = await api("/api/enrollment/" + (mode === "employee-register" ? "register" : "activate"), {
-          method: "POST", body: { email: address, password, code }
-        });
-        const next = mode === "employee-register" ? "employee-activate" : "login";
-        changeMode(next);
-        setNotice(result.message);
+      } else if (mode === "verify") {
+        const result=await api("/api/enrollment/confirm",{method:"POST",body:{tokenHash:verification}});
+        window.history.replaceState(null,"",window.location.pathname);
+        changeMode("login");setNotice(result.message);
+      } else if (["employee-register","private-register"].includes(mode)) {
+        const result=await api("/api/enrollment/signup",{method:"POST",body:{email:address,password,
+          fullName:String(form.get("fullName")||"").trim(),phone:String(form.get("phone")||"").trim(),
+          ...(mode==="private-register"?{invite,code:String(form.get("code")||"").trim()}:{})}});
+        window.history.replaceState(null,"",window.location.pathname);
+        changeMode("login");setNotice(result.message);
+      } else if (mode==="employee-activate") {
+        const result=await api("/api/enrollment/activate",{method:"POST",body:{email:address,password,code:String(form.get("code")||"").trim()}});
+        changeMode("login");setNotice(result.message);
       } else {
         const url = import.meta.env.VITE_SUPABASE_URL;
         const key = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
@@ -129,11 +136,12 @@ function AuthPage({ onLogin }) {
     }
   }
 
-  const isRegister = false;
+  const isRegister = mode==="private-register";
+  const isVerify = mode==="verify";
   const isForgot = mode === "forgot";
   const isEmployeeRegister = mode === "employee-register";
   const isActivate = mode === "employee-activate";
-  const isEnrollment = isEmployeeRegister || isActivate;
+  const isEnrollment = isEmployeeRegister || isActivate || isRegister;
   const needsConfirm = isRegister || isEmployeeRegister;
 
   return (
@@ -155,21 +163,21 @@ function AuthPage({ onLogin }) {
       <section className="auth-main">
         <div className="auth-panel">
           <div className="mobile-brand"><Brand /></div>
-          <p className="eyebrow">{isRegister ? "CREATE ACCOUNT" : isForgot ? "ACCOUNT RECOVERY" : isEnrollment ? "EMPLOYEE ENROLLMENT" : "WELCOME BACK"}</p>
-          <h2>{isRegister ? "Create your workspace" : isForgot ? "Reset your password" : isEmployeeRegister ? "Join as employee" : isActivate ? "Submit for approval" : "Sign in to Dosely"}</h2>
-          <p className="muted">{isRegister ? "Set up an owner account for your business." : isForgot ? "We'll send a recovery link to your email." : isEmployeeRegister ? "Use the six-digit code from your employer and create your own password. Verify your email and submit for approval within 15 minutes." : isActivate ? "Verify your email, then submit your code within 15 minutes of its creation. Your owner must approve your account." : "Enter your registered email and password."}</p>
+          <p className="eyebrow">{isVerify ? "EMAIL VERIFICATION" : isRegister ? "PRIVATE INVITATION" : isForgot ? "ACCOUNT RECOVERY" : isEnrollment ? "EMPLOYEE ENROLLMENT" : "WELCOME BACK"}</p>
+          <h2>{isVerify ? "Verify your email" : isRegister ? (ownerInvite?"Create owner account":"Create invited account") : isForgot ? "Reset your password" : isEmployeeRegister ? "Join as employee" : isActivate ? "Submit for approval" : "Sign in to Dosely"}</h2>
+          <p className="muted">{isVerify ? "Confirm your email to complete your registration." : isRegister ? "Use the exact email address that received the invitation. Your role has already been assigned." : isForgot ? "We'll send a recovery link to your email." : isEmployeeRegister ? "Enter your details and verify your email. Your pharmacy owner will review your application before you can sign in." : isActivate ? "Verify your email, then submit your code within 15 minutes of its creation. Your owner must approve your account." : "Enter your registered email and password."}</p>
 
           <Notice>{error}</Notice>
           <Notice kind="success">{notice}</Notice>
 
           <form key={mode} className="auth-form" onSubmit={submit}>
-            {isRegister && <>
-              <Field label="Business or pharmacy name" name="workspaceName" placeholder="Your business name" required maxLength={120} autoComplete="organization" />
-              <Field label="Your full name" name="fullName" placeholder="First and last name" required maxLength={120} autoComplete="name" />
+            {(isRegister || isEmployeeRegister) && <>
+              <Field label="Your full name" name="fullName" placeholder="First and last name" required minLength={2} maxLength={120} autoComplete="name" />
+              <Field label="Phone number" name="phone" type="tel" required minLength={7} maxLength={40} autoComplete="tel" placeholder="+233…" />
             </>}
-            <Field label="Email address" name="email" type="email" required placeholder="you@example.com" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} />
-            {isEnrollment && <Field label="Invitation code" name="code" required minLength={6} maxLength={6} pattern="[0-9]{6}" inputMode="numeric" autoComplete="one-time-code" placeholder="6-digit code" />}
-            {!isForgot && <>
+            {!isVerify && <Field label="Email address" name="email" type="email" required placeholder="you@example.com" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} />}
+            {(isActivate || (isRegister && ownerInvite)) && <Field label={isActivate?"Invitation code":"Owner verification code"} name="code" required minLength={6} maxLength={6} pattern="[0-9]{6}" inputMode="numeric" autoComplete="one-time-code" placeholder="6-digit code" />}
+            {!isForgot && !isVerify && <>
               <div className="field">
                 <label htmlFor="auth-password">Password</label>
                 <div className="password-field">
@@ -180,15 +188,15 @@ function AuthPage({ onLogin }) {
               {needsConfirm && <Field label="Confirm password" name="confirmPassword" type={showPassword ? "text" : "password"} required placeholder="Repeat your password" autoComplete="new-password" />}
             </>}
             {mode === "login" && <button type="button" className="text-link forgot-link" disabled={busy} onClick={() => changeMode("forgot")}>Forgot password?</button>}
-            <button type="submit" className="primary-button" disabled={busy}>{busy ? "Please wait…" : isRegister ? "Create workspace" : isForgot ? "Send recovery email" : isEmployeeRegister ? "Create employee account" : isActivate ? "Submit for approval" : "Sign in"}</button>
+            <button type="submit" className="primary-button" disabled={busy}>{busy ? "Please wait…" : isVerify ? "Verify email" : isRegister ? "Create account" : isForgot ? "Send recovery email" : isEmployeeRegister ? "Create employee account" : isActivate ? "Submit for approval" : "Sign in"}</button>
           </form>
           <div className="auth-switch">
-            {mode === "login" ? <span>Employees need an invitation from the owner.</span> :
-              <button className="text-link" disabled={busy} onClick={() => changeMode("login")}>Back to sign in</button>}
+            {mode === "login" ? <span>New employees can apply for access. Owners must use a private invitation.</span> :
+              <button className="text-link" disabled={busy} onClick={() => {window.history.replaceState(null,"",window.location.pathname);changeMode("login");}}>Back to sign in</button>}
           </div>
           <div className="auth-switch" style={{marginTop:12}}>
             {mode === "login" && <button className="text-link" disabled={busy} onClick={() => changeMode("employee-register")}>Join as employee</button>}
-            {isEmployeeRegister && <button className="text-link" disabled={busy} onClick={() => changeMode("employee-activate")}>Already verified? Submit for approval</button>}
+            {isEmployeeRegister && <button className="text-link" disabled={busy} onClick={() => changeMode("employee-activate")}>Have an older invitation code?</button>}
             {isActivate && <button className="text-link" disabled={busy} onClick={() => changeMode("employee-register")}>Need to create an employee account?</button>}
           </div>
         </div>
@@ -342,7 +350,8 @@ export default function App() {
     setLoading(true);
     setError("");
     try {
-      const active = await getSession({ signal });
+      const params=new URLSearchParams(window.location.hash.slice(1));
+      const active = params.has("invite")||params.has("verify")?null:await getSession({ signal });
       if (!signal?.aborted) setSession(active);
     } catch (err) {
       if (!signal?.aborted) setError(err.message);
