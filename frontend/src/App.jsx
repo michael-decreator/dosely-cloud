@@ -58,10 +58,39 @@ function Field({ label, ...props }) {
   return <label className="field"><span>{label}</span><input {...props} /></label>;
 }
 
-function AuthPage({ onLogin }) {
-  const [link] = useState(()=>new URLSearchParams(window.location.hash.slice(1)));
-  const invite=link.get("invite"), verification=link.get("verify"), ownerInvite=link.get("owner")==="1";
-  const [mode, setMode] = useState(()=>verification?"verify":invite?"private-register":"login");
+// Confirmation callbacks can come from Dosely's custom verification email or
+// from a previous Supabase action link. A redirect alone is never proof of verification.
+function readEnrollmentLink() {
+  const fragment=new URLSearchParams(window.location.hash.slice(1)),query=new URLSearchParams(window.location.search);
+  const error=fragment.get("error")||query.get("error")||fragment.get("error_code")||query.get("error_code");
+  const type=fragment.get("type")||query.get("type");
+  const hash=fragment.get("verify")||(type==="email"||type==="signup"?query.get("token_hash"):null);
+  const callbackToken=(type==="signup"||type==="email")?fragment.get("access_token"):null;
+  return {invite:fragment.get("invite"),ownerInvite:fragment.get("owner")==="1",hash,callbackToken,
+    invalid:!!error||(!hash&&!callbackToken&&(fragment.has("verify")||fragment.has("access_token")||query.has("code")||query.has("token_hash")))};
+}
+const enrollmentViews={
+  email_pending:{title:"Check your email",description:"Your account is not verified yet. Open the newest verification email, then complete verification.",step:1},
+  awaiting_approval:{title:"Awaiting owner approval",description:"Your email is verified. Your application is awaiting the pharmacy owner’s approval. You will be able to access Dosely once it is approved.",step:2},
+  active:{title:"Email verified",description:"Your account is active. Sign in to start using Dosely.",step:3},
+  expired:{title:"Invitation expired",description:"Your invitation or application has expired. Ask your owner for a new invitation or apply again as an employee."},
+  cancelled:{title:"Application declined or cancelled",description:"Your application or invitation is no longer active. Contact your pharmacy owner."},
+  suspended:{title:"Account suspended",description:"Your account is suspended. Contact your pharmacy owner."},
+  deactivated:{title:"Account deactivated",description:"Your account has been deactivated. Contact your pharmacy owner."},
+  pending:{title:"Awaiting activation",description:"Your account is not active yet. Contact your pharmacy owner."},
+  none:{title:"No application found",description:"Your email is verified, but no pharmacy application is linked to your account. Apply as an employee or contact the owner."}
+};
+function statusFromError(err){
+  if(err?.code==="EMAIL_NOT_VERIFIED"||err?.code==="ENROLLMENT_UNVERIFIED")return "email_pending";
+  const status=err?.code?.startsWith("ENROLLMENT_")?err.code.slice(11).toLowerCase():"";
+  return Object.hasOwn(enrollmentViews,status)?status:"";
+}
+
+function AuthPage({ onLogin, initialStatus="" }) {
+  const [link]=useState(readEnrollmentLink);
+  const {invite,hash:verification,ownerInvite,callbackToken}=link;
+  const [accountStatus,setAccountStatus]=useState(initialStatus);
+  const [mode, setMode] = useState(()=>initialStatus?"account-status":link.invalid?"invalid-link":verification||callbackToken?"verify":invite?"private-register":"login");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -75,6 +104,15 @@ function AuthPage({ onLogin }) {
     setShowPassword(false);
   }
 
+  function showStatus(status,message=""){
+    setAccountStatus(status);changeMode("account-status");setNotice(message);
+  }
+  function handleEnrollment(result){
+    if(!Object.hasOwn(enrollmentViews,result.enrollmentStatus))throw new Error("The cloud returned no verified account status. Sign in to check your account, or deploy the latest Dosely backend.");
+    window.history.replaceState(null,"",window.location.pathname);
+    showStatus(result.enrollmentStatus,result.message);
+  }
+
   async function submit(event) {
     event.preventDefault();
     if (busy) return;
@@ -84,7 +122,7 @@ function AuthPage({ onLogin }) {
     const address = email.trim();
     const password = String(form.get("password") || "");
 
-    if (!["forgot","verify"].includes(mode)) {
+    if (["private-register","employee-register","employee-activate"].includes(mode)) {
       const problem = passwordError(password);
       if (problem) { setError(problem); return; }
     }
@@ -99,21 +137,31 @@ function AuthPage({ onLogin }) {
         await api("/api/auth/login", { method: "POST", body: { email: address, password } });
         // Confirm cloud authorization, rather than trusting browser state.
         const session = await getSession({throwInactive:true});
-        if (!session) throw new Error("Login was accepted but no session was established. Check your email verification and ask your owner whether they have approved your account.");
+        if (!session) throw new Error("Sign-in did not establish an active session. Try again.");
         onLogin(session);
       } else if (mode === "verify") {
-        const result=await api("/api/enrollment/confirm",{method:"POST",body:{tokenHash:verification}});
-        window.history.replaceState(null,"",window.location.pathname);
-        changeMode("login");setNotice(result.message);
+        if(callbackToken){
+          try{
+            const session=await api("/api/auth/me",{confirmationToken:callbackToken});
+            if(!session.user?.id||!session.workspace?.id)throw new Error("Unable to confirm account access. Sign in to check your status.");
+            handleEnrollment({enrollmentStatus:"active"});
+          }catch(err){
+            const status=statusFromError(err);
+            if(!status)throw err;
+            handleEnrollment({enrollmentStatus:status});
+          }
+        }else{
+          const result=await api("/api/enrollment/confirm",{method:"POST",body:{tokenHash:verification}});
+          handleEnrollment(result);
+        }
       } else if (["employee-register","private-register"].includes(mode)) {
         const result=await api("/api/enrollment/signup",{method:"POST",body:{email:address,password,
           fullName:String(form.get("fullName")||"").trim(),phone:String(form.get("phone")||"").trim(),
           ...(mode==="private-register"?{invite,code:String(form.get("code")||"").trim()}:{})}});
-        window.history.replaceState(null,"",window.location.pathname);
-        changeMode("login");setNotice(result.message);
+        handleEnrollment(result);
       } else if (mode==="employee-activate") {
         const result=await api("/api/enrollment/activate",{method:"POST",body:{email:address,password,code:String(form.get("code")||"").trim()}});
-        changeMode("login");setNotice(result.message);
+        handleEnrollment(result);
       } else {
         const url = import.meta.env.VITE_SUPABASE_URL;
         const key = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
@@ -130,7 +178,11 @@ function AuthPage({ onLogin }) {
         setNotice("If the email is registered, a recovery link will be sent. Open the newest email once to reset your password.");
       }
     } catch (err) {
-      setError(err?.message || "Something went wrong. Please try again.");
+      const status=statusFromError(err);
+      if(status&&(mode==="login"||mode==="verify")){window.history.replaceState(null,"",window.location.pathname);showStatus(status,err.message);}
+      else if(mode==="verify"&&(err?.code==="INVALID_VERIFICATION_LINK"||err?.code==="SESSION_EXPIRED")){
+        window.history.replaceState(null,"",window.location.pathname);changeMode("invalid-link");setError(err.message);
+      }else setError(err?.message || "Something went wrong. Please try again.");
     } finally {
       setBusy(false);
     }
@@ -143,6 +195,8 @@ function AuthPage({ onLogin }) {
   const isActivate = mode === "employee-activate";
   const isEnrollment = isEmployeeRegister || isActivate || isRegister;
   const needsConfirm = isRegister || isEmployeeRegister;
+  const statusView=mode==="account-status"?enrollmentViews[accountStatus]:null;
+  const invalidLink=mode==="invalid-link";
 
   return (
     <main className="auth-layout">
@@ -163,6 +217,21 @@ function AuthPage({ onLogin }) {
       <section className="auth-main">
         <div className="auth-panel">
           <div className="mobile-brand"><Brand /></div>
+          {statusView||invalidLink ? <div className="enrollment-status">
+            <div className={"enrollment-symbol "+((statusView?.step===2||statusView?.step===3)?"verified":invalidLink?"invalid":"")}>
+              <Icon name={statusView?.step===2||statusView?.step===3?"check":invalidLink?"alert":"mail"}/>
+            </div>
+            <h2>{statusView?.title||"Verification link unavailable"}</h2>
+            <p className="muted">{statusView?.description||"This verification link may have expired, been used, or opened incorrectly. Sign in to check your account's actual status."}</p>
+            {statusView?.step===2&&<ol className="enrollment-steps" aria-label="Account setup progress">
+              {["Verify email","Owner approval","Account active"].map((label,i)=><li key={label} className={i<statusView.step-1?"complete":i===statusView.step-1?"current":""}><span>{i<statusView.step-1?"✓":i+1}</span>{label}</li>)}
+            </ol>}
+            <Notice>{error}</Notice>
+            {notice&&notice!==statusView?.description&&<Notice kind={["active","awaiting_approval"].includes(accountStatus)?"success":accountStatus==="email_pending"?"info":"error"}>{notice}</Notice>}
+            <button className="primary-button" onClick={()=>{window.history.replaceState(null,"",window.location.pathname);changeMode("login");}}>{accountStatus==="awaiting_approval"?"Check approval / sign in":"Back to sign in"}</button>
+            {(invalidLink||["email_pending","expired","none"].includes(accountStatus))&&<button className="secondary-button" onClick={()=>changeMode(invite?"private-register":"employee-register")}>{invite?"Return to invited signup":"Return to employee signup"}</button>}
+            {accountStatus==="email_pending"&&<p className="muted">If the email is missing or expired, use your original signup details to request a new email. For an invited account, reopen the original invitation or ask the inviting owner for a new one. Check your spam folder.</p>}
+          </div> : <>
           <p className="eyebrow">{isVerify ? "EMAIL VERIFICATION" : isRegister ? "PRIVATE INVITATION" : isForgot ? "ACCOUNT RECOVERY" : isEnrollment ? "EMPLOYEE ENROLLMENT" : "WELCOME BACK"}</p>
           <h2>{isVerify ? "Verify your email" : isRegister ? (ownerInvite?"Create owner account":"Create invited account") : isForgot ? "Reset your password" : isEmployeeRegister ? "Join as employee" : isActivate ? "Submit for approval" : "Sign in to Dosely"}</h2>
           <p className="muted">{isVerify ? "Confirm your email to complete your registration." : isRegister ? "Use the exact email address that received the invitation. Your role has already been assigned." : isForgot ? "We'll send a recovery link to your email." : isEmployeeRegister ? "Enter your details and verify your email. Your pharmacy owner will review your application before you can sign in." : isActivate ? "Verify your email, then submit your code within 15 minutes of its creation. Your owner must approve your account." : "Enter your registered email and password."}</p>
@@ -199,6 +268,7 @@ function AuthPage({ onLogin }) {
             {isEmployeeRegister && <button className="text-link" disabled={busy} onClick={() => changeMode("employee-activate")}>Have an older invitation code?</button>}
             {isActivate && <button className="text-link" disabled={busy} onClick={() => changeMode("employee-register")}>Need to create an employee account?</button>}
           </div>
+          </>}
         </div>
       </section>
     </main>
@@ -345,16 +415,22 @@ export default function App() {
   const [session, setSession] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [initialStatus,setInitialStatus]=useState("");
 
   const load = useCallback(async (signal) => {
     setLoading(true);
     setError("");
+    setInitialStatus("");
     try {
-      const params=new URLSearchParams(window.location.hash.slice(1));
-      const active = params.has("invite")||params.has("verify")?null:await getSession({ signal });
+      const link=readEnrollmentLink();
+      const active = link.invite||link.hash||link.callbackToken||link.invalid?null:await getSession({ signal });
       if (!signal?.aborted) setSession(active);
     } catch (err) {
-      if (!signal?.aborted) setError(err.message);
+      if (!signal?.aborted) {
+        const status=statusFromError(err);
+        if(status){setSession(null);setInitialStatus(status);}
+        else setError(err.message);
+      }
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
@@ -377,5 +453,5 @@ export default function App() {
     </div></main>;
   }
 
-  return session ? <Dashboard session={session} onLogout={clearSession} onSessionExpired={sessionExpired} onProfileSaved={profileSaved} /> : <AuthPage onLogin={setSession} />;
+  return session ? <Dashboard session={session} onLogout={clearSession} onSessionExpired={sessionExpired} onProfileSaved={profileSaved} /> : <AuthPage onLogin={setSession} initialStatus={initialStatus} />;
 }

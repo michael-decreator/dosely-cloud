@@ -1,0 +1,106 @@
+/* Load after all feature styles. Keep the page itself within the viewport,
+   with only genuinely wide tables scrolling inside their own panels. */
+@media screen {
+  html, body, #root { min-width: 0; max-width: 100%; }
+  body { overflow-wrap: break-word; }
+  .main-content, .main-area, .app-shell, .auth-layout, .auth-panel,
+  .biz-page, .employees-page, .catalogue-page, .shared-page, .mail-page,
+  .backup-page, .panel, .field, fieldset, .biz-panel-title, .topbar-left, .topbar-right { min-width: 0; }
+  .panel > *, .biz-page > *, .employees-page > *, .catalogue-page > *, .shared-page > * { min-width: 0; }
+  input:not([type=checkbox]):not([type=radio]), select, textarea { min-width: 0; max-width: 100%; }
+  button { max-width: 100%; }
+  .biz-table-scroll, .catalogue-scroll, .employee-scroll, .shared-table, .table-scroll,
+  .backup-scroll, .ds-alert-table-scroll, .mail-table { max-width: 100%; min-width: 0; overflow-x: auto; }
+  .biz-table-scroll, .catalogue-scroll, .employee-scroll, .ds-alert-table-scroll { -webkit-overflow-scrolling: touch; }
+  .biz-panel-title, .section-heading, .biz-filters, .biz-range, .pos-tabs, .pos-line-head,
+  .inventory-list-footer, .catalogue-actions, .profile-actions, .employee-actions { flex-wrap: wrap; }
+  .auth-layout, .auth-main, .center-screen { min-height: 100dvh; }
+  .enrollment-status { display: grid; gap: 15px; }
+  .enrollment-status h2 { margin-bottom: 0; }
+  .enrollment-status .muted { margin: 0; }
+  .enrollment-status .notice { margin: 0; }
+  .notice-info { background:#edf6fa; color:#315c70; border-color:#d2e5ee; }
+  .enrollment-symbol { display: grid; place-items: center; border-radius: 16px; background:#fff3df; color:#986315; width:60px; height:60px; }
+  .enrollment-symbol.verified { background:#e2f3e9; color:#117750; }
+  .enrollment-symbol.invalid { background:#fff0ed; color:#a03f35; }
+  .enrollment-symbol svg { width:30px; height:30px; }
+  .enrollment-steps { list-style:none; display:grid; gap:10px; padding:15px; margin:3px 0; background:#f5f8f6; border:1px solid var(--line); border-radius:12px; }
+  .enrollment-steps li { display:flex; gap:11px; align-items:center; font-size:14px; color:var(--muted); }
+  .enrollment-steps li > span { flex:none; width:28px; height:28px; display:grid; place-items:center; border-radius:50%; background:#e5eae7; font-size:12px; font-weight:700; }
+  .enrollment-steps li.complete > span { background:#d9f0e2; color:#137a4e; }
+  .enrollment-steps li.current { color:var(--ink); font-weight:700; }
+  .enrollment-steps li.current > span { background:var(--green); color:#fff; }
+  .enrollment-status .secondary-button { width:100%; }
+  .biz-receipt { min-width:0; max-width:100%; }
+  .biz-receipt .biz-table { min-width:0; table-layout:fixed; overflow-wrap:anywhere; }
+  .biz-receipt .biz-table td, .biz-receipt .biz-table th { white-space:normal; }
+  .biz-receipt .biz-table th:first-child { width:50%; }
+  @media (max-width: 1024px) {
+    .app-shell { display:block; }
+    .sidebar { position:fixed; left:0; top:0; bottom:0; width:min(300px,88vw); height:100dvh; transform:translateX(-100%); visibility:hidden; transition:transform .2s ease,visibility .2s; z-index:20; padding-bottom:max(14px,env(safe-area-inset-bottom)); }
+    .sidebar.sidebar-open { transform:translateX(0); visibility:visible; }
+    .mobile-overlay { display:block; position:fixed; inset:0; border:0; background:#0b241c66; z-index:19; }
+    .mobile-menu { flex:none; display:inline-flex; align-items:center; justify-content:center; min-height:44px; padding:9px 12px; border:1px solid var(--line); border-radius:9px; background:white; font-size:13px; font-weight:650; }
+    .topbar { flex-wrap:wrap; padding:10px clamp(12px,3vw,24px); }
+    .topbar-left { flex:1 1 180px; }
+    .topbar-right { flex:0 1 auto; gap:7px; }
+    .topbar-right .shared-status { display:none; } /* Cloud badge remains visible. */
+    .topbar-left > span { overflow-wrap:anywhere; }
+    .main-content.phase12-content { padding:20px clamp(12px,3vw,24px) 32px; }
+    .pos-simple .pos-grid { grid-template-columns: minmax(0,1fr); }
+    .biz-dashboard-grid, .ds-analytics-grid, .backup-layout { grid-template-columns:minmax(0,1fr); }
+  }
+  @media(max-width: 760px) {
+    .auth-layout { display:block; }
+    .auth-aside { display:none; }
+    .auth-main { padding:clamp(20px,6vw,44px) clamp(16px,5vw,32px) max(30px,env(safe-area-inset-bottom)); align-items:flex-start; }
+    .mobile-brand { display:block; margin-bottom:30px; }
+    .auth-panel { width:min(100%,440px); }
+    .auth-panel h2 { font-size:clamp(25px,6vw,32px); overflow-wrap:anywhere; }
+    .auth-form { gap:14px; }
+    .main-content input:not([type=checkbox]):not([type=radio]), .main-content textarea, .main-content select, .auth-panel input { font-size:16px; } /* Prevent iOS zoom on focus. */
+    .main-content .primary-button, .main-content .secondary-button, .auth-panel .primary-button, .auth-panel .secondary-button, .text-link, .employee-tabs button { min-height:44px; }
+    .auth-panel .password-toggle { min-height:44px; }
+    .auth-panel .text-link { min-height:44px; display:inline-flex; align-items:center; }
+    .biz-actions > *, .catalogue-actions > *, .employee-actions > *, .mail-buttons > *, .ds-header-actions > * { max-width:100%; white-space:normal; }
+    .biz-range input[type=date] { min-width:0; }
+    .biz-filters > *, .biz-range > *, .employee-filters > *, .catalogue-filters > * { min-width:0; max-width:100%; }
+    .pos-products { grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr)); }
+    .inventory-detail-layout, .supplier-detail-grid, .supplier-overview, .profile-edit-grid, .profile-email-form { grid-template-columns:minmax(0,1fr); }
+    .employee-approval-panel { padding:14px; }
+    .employee-approval-panel .employee-table { min-width:0; display:block; }
+    .employee-approval-panel .employee-table thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+    .employee-approval-panel .employee-table tbody { display:grid; gap:12px; }
+    .employee-approval-panel .employee-table tr { display:grid; gap:9px; border:1px solid var(--line); border-radius:10px; padding:12px; }
+    .employee-approval-panel .employee-table td { display:block; padding:0; border:0; white-space:normal; overflow-wrap:anywhere; }
+    .employee-approval-panel .employee-table td:nth-child(2)::before { content:"Requested: "; color:var(--muted); }
+    .employee-approval-panel .employee-table .employee-actions > button { flex:1 1 90px; }
+    .ds-alert-table-scroll table { min-width:520px; }
+    .biz-receipt .biz-table td { padding:10px 5px; font-size:12px; }
+    .ds-alert-button { min-height:44px; }
+    .pos-simple .pos-scroll-cart { max-height:none; overflow:visible; }
+    .biz-payment-grid, .batch-fields, .audit-grid { grid-template-columns:minmax(0,1fr); }
+    .profile-grid > div, .profile-header > div { min-width:0; overflow-wrap:anywhere; }
+  }
+  @media (max-width: 480px) {
+    .topbar-left { flex-basis:100%; }
+    .topbar-right { flex:1 1 100%; justify-content:flex-start; }
+    .topbar-right .ds-alert-button { margin-left:auto; }
+    .topbar-right .compact-button { min-height:44px; }
+    .main-content.phase12-content { padding:16px 10px 28px; }
+    .main-content .panel:not(.inventory-metric):not(.biz-metric) { max-width:100%; }
+    .employee-filters, .catalogue-filters, .inventory-detail-metrics, .cash-count-fields,
+    .expense-totals, .calculator-fields, .ops-alert-metrics, .ds-donut-layout { grid-template-columns:minmax(0,1fr); }
+    .calculator-fields button { grid-column:auto; }
+    .biz-metrics, .inventory-metrics, .summary-grid, .backup-metrics, .shared-metrics, .mail-summary {
+       grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr));
+    }
+    .biz-heading h1, .welcome h1 { font-size:25px; }
+    .section-heading > *, .biz-panel-title > * { min-width:0; max-width:100%; }
+    .employee-tabs { padding:8px; gap:4px; }
+    .employee-tabs button { flex:1 1 120px; }
+    .biz-range { width:100%; }
+    .biz-range > * { flex:1 1 120px; }
+  }
+  @media(prefers-reduced-motion:reduce) { .sidebar { transition:none; } }
+}

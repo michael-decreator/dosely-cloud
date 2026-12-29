@@ -1,1 +1,3 @@
-const p=new URLSearchParams(location.hash.slice(1));if(p.has("error"))document.getElementById("status").textContent="The confirmation link could not be verified. Request a new link or contact the owner.";history.replaceState(null,"",location.pathname);
+// Older Supabase action links arrive here. Pass their result to the app,
+// which verifies the actual account status; do not claim confirmation here.
+location.replace("/"+location.search+location.hash);

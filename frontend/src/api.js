@@ -8,14 +8,21 @@ export function cloudAuth(){
  return client;
 }
 export class ApiError extends Error{
- constructor(message,status=0){super(message);this.name="ApiError";this.status=status;}
+ constructor(message,status=0,code=""){super(message);this.name="ApiError";this.status=status;this.code=code;}
 }
-export async function api(path,{method="GET",body,signal}={}){
+export async function api(path,{method="GET",body,signal,confirmationToken}={}){
  if(!path.startsWith("/api/"))throw new Error("Invalid API path.");
  const c=cloudAuth();
  if(path==="/api/auth/login"&&method==="POST"){
   const {error}=await c.auth.signInWithPassword(body);
-  if(error)throw new ApiError("Unable to sign in. Check your password, email confirmation and connection.",error.status||0);
+  if(error){
+   const code=error.code||"";
+   if(code==="email_not_confirmed")throw new ApiError("Your email has not been verified. Open the newest verification email and confirm your address.",error.status||400,"EMAIL_NOT_VERIFIED");
+   if(code==="invalid_credentials")throw new ApiError("Incorrect email or password. Check your credentials or reset your password.",error.status||400,"INVALID_CREDENTIALS");
+   if(error.status===429)throw new ApiError("Too many sign-in attempts. Wait before trying again.",429,"RATE_LIMITED");
+   if(code==="user_banned")throw new ApiError("This account is unavailable. Contact your pharmacy owner.",403,"ENROLLMENT_SUSPENDED");
+   throw new ApiError("Unable to contact the sign-in service. Check your connection and try again.",error.status||503,"AUTH_UNAVAILABLE");
+  }
   return {status:"success"};
  }
  if(path==="/api/auth/logout"&&method==="POST"){
@@ -25,7 +32,8 @@ export async function api(path,{method="GET",body,signal}={}){
  }
  const anonymous=path.startsWith("/api/enrollment/");
  let accessToken;
- if(!anonymous){
+ if(confirmationToken&&path==="/api/auth/me"&&method==="GET"){accessToken=confirmationToken;}
+ else if(!anonymous){
   const {data,error}=await c.auth.getSession();
   if(error)throw new ApiError("Unable to verify your session. Try again.",error.status||0);
   accessToken=data.session?.access_token;
@@ -40,8 +48,8 @@ export async function api(path,{method="GET",body,signal}={}){
    ...(body===undefined?{}:{body:JSON.stringify(body)})});
   const data=await response.json().catch(()=>null);
   if(!response.ok){
-   if(response.status===404&&["/api/employees/direct-invite","/api/employees/approve","/api/enrollment/signup","/api/alerts/read"].includes(path))throw new ApiError("This operation is missing from the deployed cloud backend. Deploy the latest Dosely API to the same Supabase project.",404);
-   throw new ApiError(data?.message||"Cloud request could not be completed.",response.status);
+   if(response.status===404&&["/api/employees/direct-invite","/api/employees/approve","/api/enrollment/signup","/api/enrollment/confirm","/api/alerts/read"].includes(path))throw new ApiError("This operation is missing from the deployed cloud backend. Deploy the latest Dosely API to the same Supabase project.",404);
+   throw new ApiError(data?.message||"Cloud request could not be completed.",response.status,data?.code||"");
   }
   if(!data||typeof data!=="object")throw new ApiError("Unexpected cloud response.",503);
   return data;
@@ -56,7 +64,7 @@ export async function getSession(options){
   if(!data.user?.id||!data.workspace?.id)throw new ApiError("Incomplete cloud session.");
   return data;
  }catch(e){
-  if(e.status===401){try{await cloudAuth().auth.signOut({scope:"local"});}catch{}if(options?.throwInactive)throw e;return null;}
+  if(e.status===401){try{await cloudAuth().auth.signOut({scope:"local"});}catch{}if(options?.throwInactive||e.code?.startsWith("ENROLLMENT_")||e.code==="EMAIL_NOT_VERIFIED")throw e;return null;}
   throw e;
  }
 }

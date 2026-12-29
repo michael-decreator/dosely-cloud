@@ -52,7 +52,14 @@ const auth={
  },
  async confirmEnrollment(tokenHash:string){
   const c=authClient(),{data,error}=await c.auth.verifyOtp({token_hash:tokenHash,type:"email"});
-  if(error||!data.user?.email_confirmed_at)return null;
+  if(error){
+   if(error.status===429)return {code:"rate_limited"};
+   if(!error.status||error.status>=500)throw new Error("Email verification provider unavailable");
+   return null;
+  }
+  // OTP redemption proves possession of the email link; the database checks
+  // email_confirmed_at independently before completing enrollment.
+  if(!data.user?.id)return null;
   try{return data.user.id;}
   finally{await c.auth.signOut({scope:"local"}).catch(()=>{});}
  },

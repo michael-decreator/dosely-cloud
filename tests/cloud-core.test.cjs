@@ -442,7 +442,7 @@ test("public email verification waits for approval; private invitations grant on
   return {status:r.status,body:await r.json()};
  };
  const release=await handler(new Request(origin+"/functions/v1/dosely-api/api/release"));
- assert.equal(release.status,200);assert.deepEqual(await release.json(),{release:"registration-approval-hotfix-014",ready:true,schema:{alert_reads:true,enrollment:true,approval_recovery:true}});
+ assert.equal(release.status,200);assert.deepEqual(await release.json(),{release:"email-responsive-015",ready:true,schema:{alert_reads:true,enrollment:true,approval_recovery:true,enrollment_status:true}});
  const payload=email=>({email,password,fullName:"New Person",phone:"+233201234567"});
  const verification=()=>sent.at(-1).text.match(/https:\/\/dosely\.dev\/#verify=([a-f0-9]{64})/)[1];
  const invite=()=>sent.at(-1).text.match(/https:\/\/dosely\.dev\/#invite=([a-f0-9]{64})/)[1];
@@ -451,8 +451,12 @@ test("public email verification waits for approval; private invitations grant on
  assert.equal((await call("enrollment/signup",payload(applicant))).status,202);
  const applicantId=identities.get(applicant);
  assert.equal((await execute(driver,applicantId,{method:"GET",path:"/api/auth/me"})).status,403);
+ assert.equal((await session(applicantId)).body.code,"EMAIL_NOT_VERIFIED");
  assert.equal((await ok("owner","GET","alerts")).counts.approvals,0);
- const verified=await call("enrollment/confirm",{tokenHash:verification()});assert.equal(verified.status,200);assert.match(verified.body.message,/waiting for owner approval/);
+ const verified=await call("enrollment/confirm",{tokenHash:verification()});assert.equal(verified.status,200);assert.match(verified.body.message,/waiting for owner approval/);assert.equal(verified.body.enrollmentStatus,"awaiting_approval");
+ assert.equal((await session(applicantId)).body.code,"ENROLLMENT_AWAITING_APPROVAL");
+ const consumed=await call("enrollment/confirm",{tokenHash:verification()});
+ assert.equal(consumed.status,400);assert.equal(consumed.body.code,"INVALID_VERIFICATION_LINK");
  assert.equal((await execute(driver,applicantId,{method:"GET",path:"/api/auth/me"})).status,403);
  const pending=await ok("owner","GET","alerts",{},{kind:"approvals"});const row=pending.rows.find(x=>x.email===applicant);assert.equal(row.phone,"+233201234567");
  const read=await ok("owner","POST","alerts/read",{kind:"approvals",page:1,key:row.alert_key,read:true});
@@ -467,6 +471,12 @@ test("public email verification waits for approval; private invitations grant on
  const lost="public-recovery@example.invalid";
  assert.equal((await call("enrollment/signup",payload(lost))).status,202);
  const lostId=identities.get(lost);
+ // Provider returned an identity, but the authoritative database has not confirmed it.
+ const originalConfirm=auth.confirmEnrollment;
+ auth.confirmEnrollment=async()=>lostId;
+ const notVerified=await call("enrollment/confirm",{tokenHash:verification()});
+ assert.equal(notVerified.status,409);assert.equal(notVerified.body.code,"EMAIL_NOT_VERIFIED");
+ auth.confirmEnrollment=originalConfirm;
  assert.equal((await ok("owner","GET","employees")).snapshot.invitations.some(x=>x.email===lost),false);
  await auth.confirmEnrollment(verification());
  // Independent stock failure must not hide the approval queue or bell.
@@ -475,13 +485,13 @@ test("public email verification waits for approval; private invitations grant on
  assert.equal(partial.status,200);assert.equal(partial.body.counts.approvals,1);assert.equal(partial.body.unreadCounts.approvals,1);assert.match(partial.body.errors.refunds,/42P01/);
  const recovered=(await ok("owner","GET","employees")).snapshot.invitations.find(x=>x.email===lost);
  assert.equal(recovered.status,"awaiting_approval");
- assert.equal((await session(lostId)).status,401);
+ assert.equal((await session(lostId)).status,401);assert.equal((await session(lostId)).body.code,"ENROLLMENT_AWAITING_APPROVAL");
  assert.equal((await call("employees/approve",{password,targetId:recovered.id,role:"staff"},true)).status,200);
  assert.equal((await session(lostId)).body.user.role,"staff");
  assert.equal((await execute(driver,lostId,{method:"GET",path:"/api/employees"})).status,403);
  // Verified Auth user with no signup record cannot be silently enrolled.
  const unattached=randomUUID();await db.query("INSERT INTO auth.users(id,email,email_confirmed_at) VALUES($1,$2,now())",[unattached,"not-an-applicant@example.invalid"]);
- assert.equal((await session(unattached)).status,401);
+ assert.equal((await session(unattached)).status,401);assert.equal((await session(unattached)).body.code,"ENROLLMENT_NONE");
  assert.equal((await ok("owner","GET","employees")).snapshot.invitations.some(x=>x.email==="not-an-applicant@example.invalid"),false);
  const staffEmail="direct-new@example.invalid";
  const staffInvite=await call("employees/direct-invite",{password,email:staffEmail,role:"staff"},true);
@@ -490,7 +500,8 @@ test("public email verification waits for approval; private invitations grant on
  assert.equal((await call("enrollment/signup",{...payload("different@example.invalid"),invite:token})).status,400);
  assert.equal((await call("enrollment/signup",{...payload(staffEmail),invite:token})).status,202);
  const staffId=identities.get(staffEmail);assert.equal((await execute(driver,staffId,{method:"GET",path:"/api/auth/me"})).status,403);
- assert.equal((await call("enrollment/confirm",{tokenHash:verification()})).status,200);
+ const staffVerified=await call("enrollment/confirm",{tokenHash:verification()});
+ assert.equal(staffVerified.status,200);assert.equal(staffVerified.body.enrollmentStatus,"active");
  assert.equal((await session(staffId)).body.user.role,"staff");
  const managerEmail="private-manager@example.invalid";
  assert.equal((await call("employees/direct-invite",{password,email:managerEmail,role:"manager"},true)).status,201);

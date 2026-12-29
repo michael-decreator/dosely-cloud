@@ -16,7 +16,7 @@ function mailRow(value){
  const prefix=isInvite?invitePrefix:"Open this secure confirmation link: ";
  if(typeof value==="string"&&value.startsWith(prefix)){
   const url=value.slice(prefix.length);
-  if(/^https:\/\/[^\s<>]+$/.test(url))return '<a href="'+escape(url)+'" style="display:inline-block;padding:12px 18px;background:#0b7467;color:white;text-decoration:none;border-radius:8px">'+(isInvite?"Create account":"Verify email")+'</a>';
+  if(/^https:\/\/[^\s<>]+$/.test(url))return '<a href="'+escape(url)+'" style="display:inline-block;padding:12px 18px;background:#0b7467;color:white;text-decoration:none;border-radius:8px">'+(isInvite?"Create account":"Verify email")+'</a><br><span style="display:block;font-size:12px;overflow-wrap:anywhere;word-break:break-all;margin-top:12px">If the button does not open, copy this link into your browser:<br>'+escape(url)+'</span>';
  }
  return escape(value);
 }

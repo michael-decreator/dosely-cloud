@@ -2082,7 +2082,7 @@ var require_emailTransport = /* @__PURE__ */ __commonJSMin(((exports, module) =>
 		const prefix = isInvite ? invitePrefix : "Open this secure confirmation link: ";
 		if (typeof value === "string" && value.startsWith(prefix)) {
 			const url = value.slice(prefix.length);
-			if (/^https:\/\/[^\s<>]+$/.test(url)) return "<a href=\"" + escape(url) + "\" style=\"display:inline-block;padding:12px 18px;background:#0b7467;color:white;text-decoration:none;border-radius:8px\">" + (isInvite ? "Create account" : "Verify email") + "</a>";
+			if (/^https:\/\/[^\s<>]+$/.test(url)) return "<a href=\"" + escape(url) + "\" style=\"display:inline-block;padding:12px 18px;background:#0b7467;color:white;text-decoration:none;border-radius:8px\">" + (isInvite ? "Create account" : "Verify email") + "</a><br><span style=\"display:block;font-size:12px;overflow-wrap:anywhere;word-break:break-all;margin-top:12px\">If the button does not open, copy this link into your browser:<br>" + escape(url) + "</span>";
 		}
 		return escape(value);
 	}
@@ -2975,9 +2975,10 @@ var require_http = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 				status,
 				headers
 			});
-			const err = (s, message) => response(s, {
+			const err = (s, message, code) => response(s, {
 				status: "error",
-				message
+				message,
+				...code ? { code } : {}
 			});
 			if (o && !allowed.has(o)) return err(403, "Origin not allowed.");
 			if (req.method === "OPTIONS") return new Response(null, {
@@ -2995,12 +2996,13 @@ var require_http = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 				const body = req.method === "GET" ? {} : await parseBody(req);
 				const query = Object.fromEntries(url.searchParams);
 				if (path === "/api/release" && req.method === "GET") {
-					const release = "registration-approval-hotfix-014";
+					const release = "email-responsive-015";
 					try {
 						const schema = await services.txWork(driver, (d) => d.prepare(`SELECT
       to_regclass('dosely_data.alert_reads') IS NOT NULL AS alert_reads,
       to_regprocedure('dosely_data.complete_enrollment(uuid)') IS NOT NULL AS enrollment,
-      to_regprocedure('dosely_data.reconcile_verified_public_requests(uuid)') IS NOT NULL AS approval_recovery`).get());
+      to_regprocedure('dosely_data.reconcile_verified_public_requests(uuid)') IS NOT NULL AS approval_recovery,
+      position('confirmed_at>i.expires_at' in pg_get_functiondef(to_regprocedure('dosely_data.complete_enrollment(uuid)'))) > 0 AS enrollment_status`).get());
 						const ready = Object.values(schema).every(Boolean);
 						return response(ready ? 200 : 503, {
 							release,
@@ -3016,7 +3018,26 @@ var require_http = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 					}
 				}
 				const enrollmentResult = async (id) => (await services.txWork(driver, (d) => d.prepare("SELECT dosely_data.complete_enrollment(?::uuid) result").get(id))).result;
-				const registrationMessage = (status) => status === "active" ? "Email verified. Your account is active. You can sign in now." : status === "awaiting_approval" ? "Email verified. Your request is waiting for owner approval." : status === "expired" ? "Your invitation or request has expired. Ask the owner for a new invitation, or apply again as an employee." : "Email verified. No active application was found. Return to the signup page.";
+				const registrationMessages = {
+					active: "Email verified. Your account is active. You can sign in now.",
+					awaiting_approval: "Email verified. Your request is waiting for owner approval.",
+					pending: "Your account is awaiting activation. Contact your pharmacy owner.",
+					expired: "Your invitation or request has expired. Ask your owner for a new invitation, or apply again as an employee.",
+					cancelled: "Your application or invitation was declined or cancelled. Contact your pharmacy owner.",
+					suspended: "Your account is suspended. Contact your pharmacy owner.",
+					deactivated: "Your account has been deactivated. Contact your pharmacy owner.",
+					none: "Your email is verified, but there is no application linked to this account. Apply as an employee or contact your pharmacy owner.",
+					unverified: "Your email has not been verified. Open the newest confirmation email and complete verification."
+				};
+				const registrationResponse = (status, httpStatus = 200) => {
+					if (!Object.hasOwn(registrationMessages, status)) return err(503, "Unable to determine your account status. Try signing in again.", "STATUS_UNAVAILABLE");
+					if (status === "unverified") return err(409, registrationMessages.unverified, "EMAIL_NOT_VERIFIED");
+					return response(httpStatus, {
+						status: "success",
+						enrollmentStatus: status,
+						message: registrationMessages[status]
+					});
+				};
 				if (path === "/api/enrollment/signup" && req.method === "POST") {
 					const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "", name = typeof body.fullName === "string" ? body.fullName.trim() : "", phone = typeof body.phone === "string" ? body.phone.trim() : "";
 					const invite = body.invite ?? null, code = body.code ?? "";
@@ -3029,9 +3050,8 @@ var require_http = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 					if (!mailConfig.ready) fail(503, "Email delivery is not configured. Ask the owner.");
 					const identity = await auth.enrollmentIdentity(email, body.password);
 					if (!identity) fail(409, "Unable to create this account. If you already registered, use your existing password or reset it, then try again.");
-					let prepared;
 					try {
-						prepared = (await services.txWork(driver, (d) => d.prepare("SELECT dosely_data.prepare_enrollment(?::uuid,?,?,?,?) result").get(identity.id, name, phone, inviteHash, codeHash))).result;
+						(await services.txWork(driver, (d) => d.prepare("SELECT dosely_data.prepare_enrollment(?::uuid,?,?,?,?) result").get(identity.id, name, phone, inviteHash, codeHash))).result;
 					} catch (e) {
 						if ([
 							"P0001",
@@ -3040,14 +3060,7 @@ var require_http = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 						].includes(e.code)) fail(409, "This account already has access or the invitation is no longer valid. Sign in or contact your owner.");
 						throw e;
 					}
-					if (identity.verified) return response(202, {
-						status: "success",
-						message: registrationMessage((await enrollmentResult(identity.id)).status)
-					});
-					if (prepared.status === "awaiting_approval") return response(202, {
-						status: "success",
-						message: "Your application is already awaiting owner approval."
-					});
+					if (identity.verified) return registrationResponse((await enrollmentResult(identity.id)).status, 202);
 					if (!/^[A-Za-z0-9_-]{32,128}$/.test(identity.tokenHash || "")) fail(503, "Unable to generate a verification link.");
 					const link = publicOrigin + "/#verify=" + identity.tokenHash;
 					try {
@@ -3057,6 +3070,7 @@ var require_http = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 					}
 					return response(202, {
 						status: "success",
+						enrollmentStatus: "email_pending",
 						message: "Check your inbox and spam folder. Open the newest verification email and select Verify email."
 					});
 				}
@@ -3064,11 +3078,9 @@ var require_http = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 					if (typeof body.tokenHash !== "string" || !/^[A-Za-z0-9_-]{32,128}$/.test(body.tokenHash)) fail(400, "Invalid email verification link.");
 					if (!await services.limit(driver, "verify-global", 120, 60) || !await services.limit(driver, "verify:" + services.hash(body.tokenHash), 5, 15)) fail(429, "Too many attempts. Try again later.");
 					const id = await auth.confirmEnrollment(body.tokenHash);
-					if (!id) fail(400, "This verification link is invalid, expired or already used. Try signing in, or register again to request a fresh link.");
-					return response(200, {
-						status: "success",
-						message: registrationMessage((await enrollmentResult(id)).status)
-					});
+					if (id?.code === "rate_limited") return err(429, "Too many verification attempts. Wait before trying again.", "RATE_LIMITED");
+					if (!id) return err(400, "This verification link is invalid, expired or already used. Sign in to check your account status. If your email is not verified, request a fresh link.", "INVALID_VERIFICATION_LINK");
+					return registrationResponse((await enrollmentResult(id)).status);
 				}
 				if (path === "/api/enrollment/register" && req.method === "POST") {
 					const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "", code = typeof body.code === "string" ? body.code.trim() : "";
@@ -3098,13 +3110,15 @@ var require_http = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 					if (result.status !== "awaiting_approval") fail(403, "Invitation could not be submitted for approval.");
 					return response(202, {
 						status: "success",
+						enrollmentStatus: "awaiting_approval",
 						message: "Request submitted. Your pharmacy owner must approve your account before you can sign in."
 					});
 				}
 				const accessToken = token(req);
 				if (!accessToken) return err(401, "Sign in first.");
 				const user = await auth.verify(accessToken);
-				if (!user?.id || !user.email_confirmed_at || !user.email) return err(401, "Sign in with a verified email.");
+				if (!user?.id || !user.email) return err(401, "Your sign-in session has expired. Sign in again.", "SESSION_EXPIRED");
+				if (!user.email_confirmed_at) return err(401, registrationMessages.unverified, "EMAIL_NOT_VERIFIED");
 				if (path === "/api/employees/direct-invite" && req.method === "POST" && !mailConfig.ready) fail(503, "Email delivery is not configured.");
 				let verifiedOwnerId;
 				if (ownerConfirmation(req.method, path)) {
@@ -3135,7 +3149,7 @@ var require_http = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 						method: "GET",
 						path: "/api/auth/me"
 					});
-					else return err(401, completed.status === "awaiting_approval" ? "Your email is verified. Your account is waiting for owner approval." : "This account is not an active member of the pharmacy.");
+					else return err(401, registrationMessages[completed.status] || "Unable to determine your account status. Contact your owner.", "ENROLLMENT_" + String(completed.status || "none").toUpperCase());
 				}
 				if (path === "/api/employees/direct-invite" && result.status === 201) {
 					const b = result.body, brand = (await execute(driver, user.id, {
