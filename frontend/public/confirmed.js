@@ -1,0 +1,1 @@
+const p=new URLSearchParams(location.hash.slice(1));if(p.has("error"))document.getElementById("status").textContent="The confirmation link could not be verified. Request a new link or contact the owner.";history.replaceState(null,"",location.pathname);

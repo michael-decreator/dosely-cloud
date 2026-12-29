@@ -1,0 +1,19 @@
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
+
+> dosely-cloud@1.0.0 build
+> vite build
+
+vite v8.4.6 building client environment for production...
+transforming...
+✓ 87 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                     0.83 kB │ gzip:   0.43 kB
+dist/reset-password.html            1.13 kB │ gzip:   0.56 kB
+dist/assets/App-CfNTHxF_.css       11.36 kB │ gzip:   3.39 kB
+dist/assets/main-DcHOPxj5.css      66.57 kB │ gzip:  13.83 kB
+dist/assets/recovery-CErSdP34.js    1.61 kB │ gzip:   0.82 kB
+dist/assets/App-B41vVdvb.js       219.34 kB │ gzip:  56.96 kB
+dist/assets/main-YCSo-Hrr.js      433.37 kB │ gzip: 122.71 kB
+
+✓ built in 268ms

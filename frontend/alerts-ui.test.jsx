@@ -1,0 +1,59 @@
+import React from "react";
+import {beforeEach,afterEach,test,expect,vi} from "vitest";
+import {render,screen,cleanup,within,waitFor} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import App from "./src/App.jsx";
+import {SearchPicker,productOption} from "./src/SearchPicker";
+const json=(body,status=200)=>new Response(JSON.stringify(body),{status,headers:{"Content-Type":"application/json"}});
+let role,counts;
+const item={id:"i",product_id:"p",product_name:"Paracetamol",variant:"",sku:"DS-001",category_id:"c",category_name:"Medicine",available:0,sellable:0,expired:0,unverified:0,price_minor:800,low_stock_threshold:3,batches:[],expiry_policy:"dated",version:1};
+beforeEach(()=>{
+ role="staff";counts={expiry:1,stock:1,refunds:1};
+ stubFetch(vi.fn(async url=>{
+  if(url==="/api/auth/me")return json({user:{id:"u",fullName:"Test User",email:"user@example.test",role,employeeId:"EMP1"},workspace:{id:"w",name:"Test Pharmacy"},expiresAt:Date.now()+3600000});
+  if(url==="/api/cloud-health")return json({status:"success"});
+  if(url.startsWith("/api/alerts?")){
+   const kind=new URLSearchParams(url.split("?")[1]).get("kind");
+   return json({counts,kind,today:"2026-12-26",until:"2027-01-09",refundSince:"2026-12-13",page:1,pages:1,rows:!counts[kind]?[]:kind==="expiry"?[{id:"j",name:"Ibuprofen",sku:"DS-002",category:"Medicine",expiry:"2027-01-09",quantity:5}]:kind==="stock"?[{id:"i",name:"Paracetamol",sku:"DS-001",category:"Medicine",quantity:0}]:[{id:"r",invoice:"INV-001",actor_name:"Test Manager",actor_employee_id:"EMP2",created_at:"2026-12-26T10:00:00Z"}]});
+  }
+  if(url==="/api/catalogue")return json({items:[item],products:[{id:"p",name:"Paracetamol",category_id:"c"}],categories:[{id:"c",name:"Medicine"}],preferences:{},currency:"GHS"});
+  if(url.endsWith("/history"))return json({events:[]});
+  return json({message:"Not found"},404);
+ }));
+});
+afterEach(()=>{cleanup();vi.unstubAllGlobals();});
+test("staff can open the top-right alerts, see all three types and refresh without inventory access",async()=>{
+ const u=userEvent.setup();render(<App/>);
+ await u.click(await screen.findByRole("button",{name:"Alerts, 3 active alerts"}));
+ await screen.findByText("Expires in 14 days");
+ await u.click(screen.getByRole("button",{name:/Out of stock 1/}));
+ const stock=await screen.findByText("Restock needed");expect(stock.closest("tr").classList.contains("ds-stock-empty")).toBe(true);
+ expect(screen.queryByRole("button",{name:"View product"})).toBeNull();
+ await u.click(screen.getByRole("button",{name:/Recent refunds 1/}));
+ await screen.findByText("INV-001");
+ expect(screen.queryByRole("button",{name:"Inventory",exact:true})).toBeNull();
+ counts={expiry:0,stock:0,refunds:0};await u.click(screen.getByRole("button",{name:"Refresh alerts"}));
+ await screen.findByRole("button",{name:"Alerts, 0 active alerts"});
+ await screen.findByText("No refunds recorded in the last 14 calendar days.");
+});
+test("owner opens product from restock alert, whole inventory row is red",async()=>{
+ role="owner";const u=userEvent.setup();render(<App/>);
+ await u.click(await screen.findByRole("button",{name:"Alerts, 3 active alerts"}));
+ await u.click(screen.getByRole("button",{name:/Out of stock 1/}));
+ await u.click(await screen.findByRole("button",{name:"View product"}));
+ await screen.findByRole("heading",{name:"Product information"});
+ expect(within(document.querySelector(".inventory-metric.ds-stock-empty")).getByText("Out of stock",{exact:true})).toBeTruthy();
+ await u.click(screen.getByRole("button",{name:"Inventory",exact:true}));
+ await waitFor(()=>expect(within(document.querySelector(".inventory-list")).getByText("Out of stock",{exact:true}).closest("tr").classList.contains("ds-stock-empty")).toBe(true));
+});
+test("POS-style product search shows empty stock in red without changing selection",async()=>{
+ const u=userEvent.setup(),change=vi.fn();render(<SearchPicker label="Product / medicine" options={[productOption(item)]} value="" onChange={change}/>);
+ await u.type(screen.getByRole("combobox"),"para");
+ const option=await screen.findByRole("option",{name:/Paracetamol/});expect(option.classList.contains("ds-stock-empty")).toBe(true);
+ expect(within(option).getByText(/Out of stock/)).toBeTruthy();
+ await u.click(option);expect(change).toHaveBeenCalledWith("i");
+});
+
+function stubFetch(fn){vi.stubGlobal("fetch",vi.fn((url,...args)=>fn(String(url).replace("https://example.supabase.co/functions/v1/dosely-api",""),...args)));}
+
+vi.mock("@supabase/supabase-js",()=>({createClient:()=>({auth:{getSession:async()=>({data:{session:{access_token:"synthetic-token-only-for-tests"}},error:null}),signOut:async()=>({error:null}),signInWithPassword:async()=>({error:null})}})}));

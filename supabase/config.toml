@@ -1,0 +1,8 @@
+project_id = "dosely-cloud"
+# API verifies the real access token using Supabase Auth on every protected route.
+# Gateway verification is disabled so the invitation endpoints work without
+# a user JWT and the scheduler can use a separate private secret.
+[functions.dosely-api]
+verify_jwt = false
+[functions.dosely-jobs]
+verify_jwt = false

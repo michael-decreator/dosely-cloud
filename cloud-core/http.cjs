@@ -1,0 +1,110 @@
+"use strict";
+const {Buffer}=require("node:buffer");
+const {timingSafeEqual}=require("node:crypto");
+const {execute}=require("./dispatch.cjs"), services=require("./cloudServices.cjs"), mail=require("./emailTransport.cjs");
+const {CatalogueError}=require("./catalogue.cjs");
+const {autoBackup}=require("./cloudBackup.cjs");
+const LIMIT=128*1024;
+const fail=(status,message)=>{throw new CatalogueError(status,message);};
+const ownerConfirmation=(method,path)=>method==="PUT"&&(/^\/api\/shared\/permissions\/[^/]+$/.test(path)||path==="/api/notifications/settings")||method==="POST"&&(/^\/api\/employees\/(invite|update|cancel|refresh)$/.test(path)||path==="/api/notifications/send"||path==="/api/backups/download");
+async function parseBody(req){
+ if(!req.body)return {};
+ if(!/^application\/json(?:\s*;.*)?$/i.test(req.headers.get("content-type")||""))fail(415,"Expected JSON.");
+ if(Number(req.headers.get("content-length")||0)>LIMIT)fail(413,"Request too large.");
+ const reader=req.body.getReader();let length=0;const parts=[];
+ try{for(;;){const {done,value}=await reader.read();if(done)break;length+=value.byteLength;if(length>LIMIT){await reader.cancel();fail(413,"Request too large.");}parts.push(value);}}finally{reader.releaseLock();}
+ let body;try{body=JSON.parse(Buffer.concat(parts).toString("utf8"));}catch{fail(400,"Invalid JSON.");}
+ if(!body||typeof body!=="object"||Array.isArray(body))fail(400,"Invalid request.");
+ return body;
+}
+function passwordValid(p){return typeof p==="string"&&[...p].length>=15&&Buffer.byteLength(p)<=72;}
+function token(req){const m=(req.headers.get("authorization")||"").match(/^Bearer ([^\s]{20,8192})$/i);return m?.[1]||null;}
+function createHandler({driver,auth,origin,mailConfig=mail.config(),send=mail.send,storage,publicOrigin=origin}){
+ const allowed=new Set(Array.isArray(origin)?origin:[origin]);
+ return async req=>{
+  const url=new URL(req.url),o=req.headers.get("origin");
+  const headers={"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store","Vary":"Origin","X-Content-Type-Options":"nosniff"};
+  if(o&&allowed.has(o)){headers["Access-Control-Allow-Origin"]=o;headers["Access-Control-Allow-Headers"]="authorization, apikey, content-type, x-client-info";headers["Access-Control-Allow-Methods"]="GET, POST, PUT, OPTIONS";headers["Access-Control-Max-Age"]="600";}
+  const response=(status,body)=>new Response(JSON.stringify(body),{status,headers});
+  const err=(s,message)=>response(s,{status:"error",message});
+  if(o&&!allowed.has(o))return err(403,"Origin not allowed.");
+  if(req.method==="OPTIONS")return new Response(null,{status:204,headers});
+  if(!["GET","POST","PUT"].includes(req.method))return err(405,"Method not allowed.");
+  // Both deployed Edge prefix forms are accepted. Actual business routes remain exact.
+  const path=url.pathname.replace(/^\/(?:functions\/v1\/)?dosely-api(?=\/)/,"").replace(/\/$/,"");
+  if(!path.startsWith("/api/")||path.length>300||url.search.length>4096)return err(404,"Operation not found.");
+  try{
+   const body=req.method==="GET"?{}:await parseBody(req);
+   const query=Object.fromEntries(url.searchParams);
+   if(path==="/api/enrollment/register"&&req.method==="POST"){
+    const email=typeof body.email==="string"?body.email.trim().toLowerCase():"",code=typeof body.code==="string"?body.code.trim():"";
+    if(!mail.validEmail(email)||!passwordValid(body.password)||!/^[a-f0-9]{64}$/i.test(code))fail(400,"Enter the invited email, a valid password and the full code.");
+    if(!await services.limit(driver,"enroll:"+services.hash(email),5,15))fail(429,"Too many requests. Wait before trying again.");
+    const brand=await services.invited(driver,email,code);
+    if(!brand)fail(400,"Invalid or expired invitation for this email.");
+    if(!mailConfig.ready)fail(503,"Email delivery is not configured. Ask the owner.");
+    // Admin generates the verified signup link only after proof of invitation.
+    // The dashboard must disable public signups. Never use admin to mark email verified.
+    const link=await auth.signupLink(email,body.password,brand,publicOrigin+"/confirmed.html");
+    if(!link)fail(409,"Registration could not be confirmed. If you already have an account, verify or reset its password, then activate the invitation.");
+    try{await send(mail.payload(brand,email,"Verify your employee account",[["Confirm your email",["Open this secure confirmation link: "+link,"After verification, open Dosely and choose Activate invitation, using your original invitation code."]]],mailConfig),services.hash(link),mailConfig);}
+    catch{fail(503,"Account creation may have succeeded, but email delivery could not be confirmed. Use password recovery or contact the owner before retrying.");}
+    return response(202,{status:"success",message:"Check your email to verify your account. Then activate your invitation."});
+   }
+   if(path==="/api/enrollment/activate"&&req.method==="POST"){
+    const email=typeof body.email==="string"?body.email.trim().toLowerCase():"",code=typeof body.code==="string"?body.code.trim():"";
+    if(!mail.validEmail(email)||!passwordValid(body.password)||!/^[a-f0-9]{64}$/i.test(code))fail(400,"Enter the invited email, password and code.");
+    if(!await services.limit(driver,"activate:"+services.hash(email),8,15))fail(429,"Too many attempts. Wait before trying again.");
+    const result=await auth.activate(email,body.password,services.hash(code.toLowerCase()));
+    if(!result)fail(403,"Invalid or expired invitation, password, or unverified email.");
+    // Require membership in this specific bound pharmacy, not any legacy workspace.
+    const active=await execute(driver,result.userId,{method:"GET",path:"/api/auth/me"});
+    if(active.status!==200)fail(403,"This account is not active in the designated pharmacy.");
+    return response(200,{status:"success",message:"Invitation accepted. Sign in to Dosely.",employeeId:active.body.user.employeeId});
+   }
+   const accessToken=token(req);if(!accessToken)return err(401,"Sign in first.");
+   const user=await auth.verify(accessToken);
+   if(!user?.id||!user.email_confirmed_at||!user.email)return err(401,"Sign in with a verified email.");
+   let verifiedOwnerId;
+   if(ownerConfirmation(req.method,path)){
+    if(!passwordValid(body.password))fail(400,"Enter your current owner password.");
+    const session=await execute(driver,user.id,{method:"GET",path:"/api/auth/me"});
+    if(session.status!==200||session.body.user.role!=="owner")fail(403,"Owner access required.");
+    if(!await services.limit(driver,"confirm:"+user.id,12,5))fail(429,"Too many confirmation attempts. Wait five minutes.");
+    if(!await auth.reauthenticate(user.email,body.password,user.id))fail(403,"Owner confirmation failed.");
+    verifiedOwnerId=user.id;
+   }
+   delete body.password;delete body.verifiedOwnerId;
+   const result=await execute(driver,user.id,{method:req.method,path,query,body,verifiedOwnerId,mailConfig});
+   if(path==="/api/auth/me"&&result.status===403)return err(401,"This account is not an active member of the pharmacy.");
+   if(path==="/api/employees/invite"&&result.status===201&&result.body.invitationCode){
+    const b=result.body;
+    if(mailConfig.ready)try{
+     const ws=b.snapshot.workspaceId;
+     const brand=(await execute(driver,user.id,{method:"GET",path:"/api/auth/me"})).body.workspace?.name||"Your pharmacy";
+     await send(mail.payload(brand,b.invitedEmail,"Employee invitation",[["Join your pharmacy",["Open "+publicOrigin+" and select Join as employee.","Invitation code: "+b.invitationCode,"This code expires in seven days. Keep it private."]]],mailConfig),services.hash("invite:"+ws+":"+b.invitationId),mailConfig);
+     b.message+=" Email accepted by provider.";
+    }catch{b.warning="Invitation created, but email delivery is not confirmed. Copy and share the code privately.";}
+    else b.warning="Email service not configured. Share this invitation code privately.";
+    delete b.invitedEmail;
+   }
+   // Owner-only latest backup status. No storage credential is sent to browser.
+   if(path==="/api/auth/me"&&result.status===200)result.body.mode="cloud";
+   return response(result.status,result.body);
+  }catch(e){if(e instanceof CatalogueError)return err(e.status,e.message);return err(503,"Cloud request could not be confirmed. Retry the same request if a transaction was pending.");}
+ };
+}
+function createJobsHandler({secret,driver,mailConfig=mail.config(),send=mail.send,storage,backupKey}){
+ return async req=>{
+  const header=req.headers.get("authorization")||"",actual=Buffer.from(header),expected=Buffer.from("Bearer "+secret);
+  if(req.method!=="POST"||typeof secret!=="string"||secret.length<32||actual.length!==expected.length||!timingSafeEqual(actual,expected))return new Response("Unauthorized",{status:401});
+  let kind;try{kind=(await parseBody(req)).kind;}catch{return new Response("Invalid job",{status:400});}
+  if(!["reports","backup"].includes(kind))return new Response("Invalid job",{status:400});
+  let failed=false,sent=0,backedUp=false;
+  if(kind==="reports")try{sent=await services.runReports(driver,{cfg:mailConfig,send,limit:4});}catch{failed=true;console.error("Dosely report worker failed");}
+  if(kind==="backup"&&(!storage||!backupKey))failed=true;
+  if(kind==="backup"&&storage&&backupKey)try{backedUp=await autoBackup(driver,storage,backupKey);}catch{failed=true;console.error("Dosely backup worker failed");}
+  return new Response(JSON.stringify({status:failed?"error":"success",sent,backedUp}),{status:failed?503:200,headers:{"Content-Type":"application/json","Cache-Control":"no-store"}});
+ };
+}
+module.exports={createHandler,createJobsHandler,passwordValid};

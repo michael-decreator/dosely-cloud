@@ -1,0 +1,22 @@
+:root {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  color: #172f2d;
+  background: #f3f6f5;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  --ink: #172f2d;
+  --muted: #657673;
+  --green: #087e6b;
+  --green-dark: #075f52;
+  --line: #e0e7e4;
+  --white: #ffffff;
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 320px; }
+button, input { font: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: not-allowed; }
+button:focus-visible, input:focus-visible { outline: 3px solid #26a18b; outline-offset: 3px; }
+h1, h2, h3, p { margin: 0; }
+button { color: inherit; }

@@ -1,0 +1,14 @@
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
+
+> dosely-cloud@1.0.0 test
+> vitest run --environment happy-dom
+
+
+ RUN  v5.1.2 /workspace/scratch/77b92cd347c4/phase20-dev/frontend
+
+
+ Test Files  8 passed (8)
+      Tests  36 passed (36)
+   Start at  22:04:32
+   Duration  6.31s (tests 57%, environment 22%, import 13%, transform 8%)
+

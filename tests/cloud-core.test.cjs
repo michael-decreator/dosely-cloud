@@ -1,0 +1,284 @@
+const {test,before,after}=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs"),path=require("node:path"),{randomUUID}=require("node:crypto");
+const {PGlite}=require("@electric-sql/pglite"),{execute}=require("../cloud-core/dispatch.cjs");
+const {parameters,normalize}=require("../cloud-core/db.cjs");
+const dir=path.resolve(__dirname,"..");
+const date=n=>new Date(Date.now()+n*86400000).toISOString().slice(0,10);
+const u={owner:randomUUID(),staff:randomUUID(),manager:randomUUID(),outside:randomUUID()},w=randomUUID(),other=randomUUID(),m={owner:randomUUID(),staff:randomUUID(),manager:randomUUID(),outside:randomUUID()};
+let db,driver,cat,err;
+async function execFile(folder,name){await db.exec(fs.readFileSync(path.join(dir,folder,name),"utf8"));}
+before(async()=>{
+ db=new PGlite();await db.waitReady;
+ await db.exec("CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role BYPASSRLS; CREATE SCHEMA auth; CREATE TABLE auth.users(id uuid PRIMARY KEY,email text UNIQUE,email_confirmed_at timestamptz,raw_user_meta_data jsonb DEFAULT '{}'::jsonb); CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$SELECT NULLIF(current_setting('request.jwt.claim.sub',true),'')::uuid$$; GRANT USAGE ON SCHEMA auth TO anon,authenticated; GRANT EXECUTE ON FUNCTION auth.uid() TO anon,authenticated;");
+ for(const name of fs.readdirSync(path.join(dir,"tests/account-fixtures")).sort())await execFile("tests/account-fixtures",name);
+ for(const [id,name] of [[w,"Test Pharmacy"],[other,"Other Pharmacy"]]){
+  await db.query("INSERT INTO public.workspaces(id,name) VALUES($1,$2)",[id,name]);
+  await db.query("INSERT INTO public.workspace_settings(workspace_id) VALUES($1)",[id]);
+ }
+ for(const [i,[role,uid]] of Object.entries(u).entries()){
+  await db.query("INSERT INTO auth.users(id,email,email_confirmed_at) VALUES($1,$2,now())",[uid,role+"@example.invalid"]);
+  await db.query("INSERT INTO public.profiles(id,full_name) VALUES($1,$2)",[uid,"Test "+role]);
+  await db.query("INSERT INTO public.memberships(id,workspace_id,user_id,employee_id,role) VALUES($1,$2,$3,$4,$5)",[m[role],role==="outside"?other:w,uid,"EMP00"+(i+1),role==="outside"?"owner":role]);
+ }
+ for(const name of fs.readdirSync(path.join(dir,"supabase/migrations")).sort()){
+  if(name.startsWith("008"))await db.query("SELECT dosely_data.bind_pharmacy($1,$2)",[w,u.owner]);
+  await execFile("supabase/migrations",name);
+ }
+ driver={transaction:fn=>db.transaction(fn),onError:e=>{err=e;}};
+});
+after(async()=>{if(db)await db.close();});
+async function req(role,method,path,body={},query={},opts={}){
+ err=null;return execute(driver,u[role],{method,path:"/api/"+path,body,query,...opts});
+}
+async function ok(role,method,path,body={},query={},opts={}){
+ const r=await req(role,method,path,body,query,opts);
+ assert.ok(r.status<400,JSON.stringify({path,status:r.status,message:r.body.message,dbError:err?.message,stack:err?.stack?.split("\n").slice(0,3)}));return r.body;
+}
+async function reject(role,method,path,body={},query={},status=403){const r=await req(role,method,path,body,query);assert.equal(r.status,status,JSON.stringify({path,r,error:err?.message}));}
+async function item(name,qty=10,opts={}){
+ if(!cat)cat=(await ok("owner","POST","catalogue/categories",{name:"Medicines",reason:"Initial category"})).categories[0];
+ return (await ok("owner","POST","catalogue/items",{productName:name,categoryId:cat.id,cost:"20",markup:"25",pricingMode:"auto",openingQuantity:qty,expiryPolicy:"none",lowStockThreshold:2,reason:"Opening stock",...opts})).items.find(i=>i.product_name===name);
+}
+async function find(id){return (await ok("owner","GET","catalogue")).items.find(i=>i.id===id);}
+async function l(i,quantity=1){
+ const p=await ok("staff","POST","catalogue/pick-plan/"+i.id,{quantity});
+ assert.ok(p.can_fulfil);
+ return {itemId:i.id,quantity,version:p.item.version,unitPriceMinor:p.item.price_minor,picks:p.picks.map(x=>({id:x.id,quantity:x.quantity,expiryDate:x.expiry_date}))};
+}
+const sale=(lines,extra={})=>({checkoutVersion:2,requestId:randomUUID(),confirmed:true,payment:"Cash",cashReceived:"100",lines,...extra});
+const refund={confirmed:true,reason:"Returned sale",returnToStock:true,stockConfirmed:true};
+test("API authenticated membership, isolation, roles, non-browser grants",async()=>{
+ await reject("outside","GET","catalogue");await reject("staff","GET","catalogue");
+ assert.equal((await execute(driver,null,{method:"GET",path:"/api/alerts"})).status,401);
+ assert.equal((await ok("owner","GET","shared/status")).mode,"cloud");
+ await ok("owner","GET","shared/permissions");await ok("owner","GET","shared/review");
+ await reject("staff","POST","operations/scan",{}, {},404);
+ for(const role of ["anon","authenticated","service_role"]){
+  await db.exec("SET ROLE "+role);
+  try{await assert.rejects(()=>db.query("SELECT * FROM dosely_data.business_sales"),/permission denied/);}
+  finally{await db.exec("RESET ROLE");}
+ }
+});
+test("catalogue creation, search, duplicate handling, restock, expiry and audit",async()=>{
+ const i=await item("Hand wash",10,{expiryPolicy:"dated",expiryDate:date(10)});
+ assert.equal(i.price_minor,2500);assert.equal(i.available,10);assert.equal(i.sellable,10);assert.equal(i.batches[0].status,"expiring");
+ await reject("owner","POST","catalogue/categories",{name:"medicines",reason:"Duplicate"}, {},409);
+ const p=await ok("staff","GET","catalogue/pick-items");assert.equal(p.items.find(x=>x.id===i.id).cost_minor,undefined);
+ const supplier=(await ok("owner","POST","procurement/suppliers",{name:"Wholesaler A",reason:"Create supplier"})).supplier;
+ const updated=(await ok("manager","POST","catalogue/items/"+i.id+"/stock",{kind:"receipt",quantity:3,version:i.version,reason:"Restock",unitCost:"21",expiryDate:date(40),supplierId:supplier.id})).items.find(x=>x.id===i.id);
+ assert.equal(updated.available,13);assert.equal(updated.batches[1].supplier_name,"Wholesaler A");
+ const history=await ok("owner","GET","catalogue/items/"+i.id+"/history");assert.equal(history.lastRestock.after.supplier_name,"Wholesaler A");
+ const expiry=await ok("staff","GET","alerts",{}, {kind:"expiry"});assert.ok(expiry.rows.some(r=>r.id===i.id&&r.quantity===10));
+ await ok("owner","GET","catalogue/audit");
+ const pref=await ok("owner","PUT","catalogue/preferences",{defaultMarkup:"25",reason:"Set markup",version:0});
+ assert.equal(pref.preferences.default_markup_bps,2500);
+});
+test("checkout, cash change, historical lines, redacted staff receipt and duplicate retry",async()=>{
+ const i=await item("Cash product",4),line=await l(i,2),b=sale([line],{cashReceived:"60"});
+ const r=await ok("staff","POST","business/sales",b);
+ assert.equal(r.sale.total_minor,5000);assert.equal(r.sale.cash_received_minor,6000);assert.equal(r.sale.change_minor,1000);
+ assert.equal(r.sale.cost_minor,undefined);assert.equal(r.lines[0].quantity,2);assert.equal((await find(i.id)).available,2);
+ const retry=await ok("staff","POST","business/sales",b);assert.equal(retry.sale.id,r.sale.id);assert.equal((await find(i.id)).available,2);
+ await reject("staff","POST","business/sales",{...b,cashReceived:"70"},{},409);
+ const own=await ok("owner","GET","business/sales/"+r.sale.id);assert.equal(own.sale.cost_minor,4000);
+ const history=await ok("staff","GET","business/sales",{}, {search:"Cash product"});assert.equal(history.rows[0].products[0].quantity,2);
+});
+test("invalid price, insufficient cash, expired product and failed second cart line cannot deduct stock",async()=>{
+ const i=await item("Rollback A",3),j=await item("Rollback B",2),a=await l(i),b=await l(j);
+ const expired=await item("Expired",3,{expiryPolicy:"dated",expiryDate:date(-1)});
+ const ep=await ok("staff","POST","catalogue/pick-plan/"+expired.id,{quantity:1});assert.equal(ep.can_fulfil,false);
+ await reject("staff","POST","business/sales",sale([a],{cashReceived:"1"}),{},400);
+ await reject("staff","POST","business/sales",sale([a,{...b,unitPriceMinor:1}]),{},409);
+ assert.equal((await find(i.id)).available,3);assert.equal((await find(j.id)).available,2);
+ const h=await ok("owner","GET","business/sales",{}, {search:"Rollback"});assert.equal(h.count,0);
+});
+test("same stock requested by two checkouts, only one succeeds; no stock goes below zero",async()=>{
+ const i=await item("Last unit",1),line=await l(i);
+ const rs=await Promise.all([req("staff","POST","business/sales",sale([line])),req("manager","POST","business/sales",sale([line]))]);
+ assert.deepEqual(rs.map(x=>x.status).sort(),[201,409]);assert.equal((await find(i.id)).available,0);
+ const alert=await ok("staff","GET","alerts",{}, {kind:"stock"});assert.ok(alert.rows.some(x=>x.id===i.id&&x.quantity===0));
+});
+test("verified stock refund restores exactly once and reverses recorded revenue; refund-only leaves quantity unchanged",async()=>{
+ const i=await item("Refund product",2,{expiryPolicy:"dated",expiryDate:date(20)});
+ const r=await ok("staff","POST","business/sales",sale([await l(i,2)]));
+ assert.equal((await find(i.id)).available,0);
+ await reject("staff","POST","business/sales/"+r.sale.id+"/refund",refund);
+ await reject("owner","POST","business/sales/"+r.sale.id+"/refund",{...refund,stockConfirmed:false},{},400);
+ const f=await ok("owner","POST","business/sales/"+r.sale.id+"/refund",refund);
+ assert.equal(f.refund.stock_returned,1);assert.equal((await find(i.id)).available,2);
+ assert.equal((await ok("owner","POST","business/sales/"+r.sale.id+"/refund",refund)).refund.id,f.refund.id);
+ assert.equal((await find(i.id)).available,2);
+ const r2=await ok("staff","POST","business/sales",sale([await l(i,1)]));
+ await ok("manager","POST","business/sales/"+r2.sale.id+"/refund",{...refund,returnToStock:false});
+ assert.equal((await find(i.id)).available,1);
+ const alerts=await ok("staff","GET","alerts",{}, {kind:"refunds"});
+ assert.ok(alerts.rows.some(x=>x.invoice===r.sale.invoice));assert.equal(alerts.rows[0].reason,undefined);
+ const history=await ok("owner","GET","business/sales",{}, {status:"refunded",search:"Refund product"});assert.equal(history.count,2);
+});
+test("refund transaction rolls back all stock if any original expiry has been changed",async()=>{
+ const a=await item("Refund rollback A",2),b=await item("Refund rollback B",2,{expiryPolicy:"dated",expiryDate:date(30)});
+ const r=await ok("staff","POST","business/sales",sale([await l(a),await l(b)]));
+ const current=await find(b.id);
+ await ok("owner","POST","catalogue/items/"+b.id+"/stock",{kind:"metadata",batchId:current.batches[0].id,version:current.version,expiryDate:date(40),reason:"Correct expiry"});
+ await reject("owner","POST","business/sales/"+r.sale.id+"/refund",refund,{},409);
+ assert.equal((await find(a.id)).available,1);assert.equal((await find(b.id)).available,1);
+ assert.equal((await ok("owner","GET","business/sales/"+r.sale.id)).refund,null);
+});
+test("all noncash payment types omit tender/change; staff only sees their own sales",async()=>{
+ const i=await item("Noncash",5);
+ for(const payment of ["Mobile money","Card","Other"]){
+  const data=sale([await l(i)],{payment});delete data.cashReceived;
+  const r=await ok("manager","POST","business/sales",data);assert.equal(r.sale.cash_received_minor,null);assert.equal(r.sale.change_minor,null);
+  await reject("staff","GET","business/sales/"+r.sale.id,{}, {},404);
+ }
+});
+test("supplier spending adds expense once; expense figures and financial summaries remain exact",async()=>{
+ const s=(await ok("owner","POST","procurement/suppliers",{name:"Wholesaler B",reason:"Create supplier"})).supplier;
+ const b={amount:"180.50",date:date(0),notes:"Receipt",requestId:randomUUID()};
+ const r=await ok("manager","POST","procurement/suppliers/"+s.id+"/spending",b);
+ assert.equal((await ok("manager","POST","procurement/suppliers/"+s.id+"/spending",b)).id,r.id);
+ await reject("owner","POST","procurement/suppliers/"+s.id+"/spending",{...b,amount:"190"},{},409);
+ assert.equal((await ok("owner","GET","procurement/suppliers/"+s.id+"/spending")).spent,18050);
+ assert.equal((await ok("owner","GET","procurement/suppliers",{}, {search:"wholesaler b"})).count,1);
+ const e={requestId:randomUUID(),category:"Rent",description:"Daily rent",amount:"99.99",date:date(0)};
+ const recorded=await ok("owner","POST","business/expenses",e);assert.equal((await ok("owner","POST","business/expenses",e)).id,recorded.id);
+ const d=await ok("owner","GET","business/summary");
+ assert.equal(d.expenses,28049);assert.equal(d.operating_expenses,9999);assert.equal(d.supplier_spending,18050);
+ assert.equal(d.net_profit,d.revenue-d.cost-d.operating_expenses);
+ assert.equal((await ok("owner","GET","business/expenses")).totals.total,28049);
+ assert.equal((await ok("staff","GET","business/summary")).net_profit,undefined);
+ await ok("owner","GET","business/daily-sales");await ok("owner","GET","operations/reports");await ok("owner","GET","operations/alerts");
+});
+test("physical stock count and cash reconciliation handle version and figure conflicts",async()=>{
+ const i=await item("Counted",10,{expiryPolicy:"dated",expiryDate:date(30)});
+ const x=await ok("owner","POST","catalogue/items/"+i.id+"/reconcile",{version:i.version,expiryKind:"dated",expiryDate:date(30),count:12,reason:"Physical count"});assert.equal(x.items.find(a=>a.id===i.id).available,12);
+ const f=await ok("owner","GET","business/cash-counts");
+ const b={requestId:randomUUID(),day:f.day,opening:"0",otherIn:"0",otherOut:"0",counted:"0",notes:"Physical count",salesMinor:f.cash_sales_minor,refundsMinor:f.cash_refunds_minor};
+ const r=await ok("owner","POST","business/cash-counts",b);assert.equal(r.counts[0].expected_minor,f.cash_sales_minor-f.cash_refunds_minor);
+ await reject("owner","POST","business/cash-counts",{...b,requestId:randomUUID(),salesMinor:-1},{},409);
+});
+test("purchase invoice, partial payment, settlement and stock receiving are atomic",async()=>{
+ const i=await item("Supplier invoice",3,{expiryPolicy:"dated",expiryDate:date(30)});
+ const s=(await ok("owner","POST","procurement/suppliers",{name:"Invoice supplier",reason:"New supplier"})).supplier;
+ const b={requestId:randomUUID(),supplierId:s.id,reference:"INVOICE-100",invoiceDate:date(0),dueDate:date(10),confirmed:true,lines:[{itemId:i.id,version:i.version,quantity:4,unitCost:"20",expiryPolicy:"dated",expiryDate:date(60)}],payment:{amount:"30",method:"Cash",paymentDate:date(0),confirmed:true}};
+ const r=await ok("manager","POST","procurement/purchases",b);assert.equal(r.invoice.total_minor,8000);assert.equal(r.invoice.balance_minor,5000);assert.equal((await find(i.id)).available,7);
+ assert.equal((await ok("manager","POST","procurement/purchases",b)).invoice.id,r.invoice.id);
+ const p={requestId:randomUUID(),amount:"50",method:"Bank transfer",paymentDate:date(0),confirmed:true};
+ const paid=await ok("manager","POST","procurement/purchases/"+r.invoice.id+"/payments",p);assert.equal(paid.invoice.balance_minor,0);
+ assert.equal((await ok("manager","POST","procurement/purchases/"+r.invoice.id+"/payments",p)).payments.length,2);
+ assert.equal((await ok("owner","GET","procurement/purchases",{}, {status:"paid",search:"INVOICE-100"})).count,1);
+});
+test("customers, optional linking, role privacy and permission reauthentication",async()=>{
+ const c=(await ok("owner","POST","operations/customers",{name:"Test customer",phone:"0240000000",reason:"Consent"})).customer;
+ const list=await ok("owner","GET","operations/customers",{}, {search:"test"});assert.equal(list.count,1);
+ const lookup=await ok("staff","POST","operations/customer-lookup",{code:c.code});assert.equal(lookup.customer.phone,undefined);
+ const i=await item("Linked sale",1),b=sale([await l(i)],{checkoutVersion:3,customerId:c.id});
+ const r=await ok("staff","POST","business/sales",b);
+ assert.equal((await ok("owner","GET","operations/customers/"+c.id)).rows[0].id,r.sale.id);
+ await reject("staff","GET","operations/customers/"+c.id);
+ await reject("owner","PUT","shared/permissions/"+m.staff,{allowed:["sales"],reason:"Remove POS",version:0});
+ await ok("owner","PUT","shared/permissions/"+m.staff,{allowed:["sales"],reason:"Remove POS",version:0},{},{verifiedOwnerId:u.owner});
+ await reject("staff","GET","catalogue/pick-items");await ok("staff","GET","business/sales");
+ await ok("owner","PUT","shared/permissions/"+m.staff,{allowed:["pos","sales","customerLink"],reason:"Restore POS",version:1},{},{verifiedOwnerId:u.owner});
+ await ok("staff","GET","catalogue/pick-items");
+});
+test("suspending a staff account immediately blocks all API operations",async()=>{
+ await db.query("UPDATE public.memberships SET status='suspended' WHERE id=$1",[m.staff]);
+ await reject("staff","GET","alerts");await reject("staff","GET","business/sales");
+ await db.query("UPDATE public.memberships SET status='active' WHERE id=$1",[m.staff]);
+ await ok("staff","GET","alerts");
+});
+test("server SQL arguments are bound, identifiers and numeric text are preserved",()=>{
+ assert.equal(parameters("SELECT '?' AS literal,? AS value",["data"]),"SELECT '?' AS literal,$1 AS value");
+ assert.throws(()=>parameters("SELECT ?,?",[1]),/mismatch/);
+ assert.deepEqual(normalize({fields:[{name:"total",dataTypeID:1700}],rows:[{total:"123",sku:"000001",rowid:2n}]}),[{total:123,sku:"000001"}]);
+ assert.throws(()=>normalize({fields:[{name:"total",dataTypeID:1700}],rows:[{total:"9007199254740992"}]}),/exceeds/);
+});
+
+const services=require("../cloud-core/cloudServices.cjs"),{createHandler,createJobsHandler}=require("../cloud-core/http.cjs"),backup=require("../cloud-core/cloudBackup.cjs"),mail=require("../cloud-core/emailTransport.cjs");
+const cfg={ready:true,key:"test-key",from:"reports@example.invalid"};
+test("HTTP verifies identity, blocks foreign origins, authenticates owner confirmation and protects invitation activation",async()=>{
+ const newUser=randomUUID(),email="invited@example.invalid",pw="test-owner-password-long",calls=[];
+ const auth={verify:async t=>{const role=Object.keys(u).find(k=>t==="verified-token-example-"+k);return role?{id:u[role],email:role+"@example.invalid",email_confirmed_at:new Date().toISOString()}:null;},reauthenticate:async(e,p,id)=>p===pw&&id===u.owner,signupLink:async(...a)=>{calls.push(a);return "https://example.invalid/verified";},activate:async(e,p,h)=>{if(e!==email||p!==pw)return null;await services.txWork(driver,d=>d.prepare("SELECT dosely_data.activate_invited(?::uuid,?)").get(newUser,h));return {userId:newUser};}};
+ const handler=createHandler({driver,auth,origin:"https://app.example.invalid",mailConfig:cfg,send:async()=> "mock-id"});
+ const http=async(role,method,path,body,origin="https://app.example.invalid")=>handler(new Request("https://test.invalid/functions/v1/dosely-api/api/"+path,{method,headers:{origin,"Content-Type":"application/json",...(role?{Authorization:"Bearer verified-token-example-"+role}:{})},...(body?{body:JSON.stringify(body)}:{})}));
+ assert.equal((await http(null,"GET","auth/me")).status,401);
+ assert.equal((await http("owner","GET","auth/me",null,"https://bad.invalid")).status,403);
+ assert.equal((await http("outside","GET","auth/me")).status,401);
+ const body={fullName:"Invited Staff",email,role:"staff",reason:"Add employee",password:pw,verifiedOwnerId:u.owner};
+ assert.equal((await http("staff","POST","employees/invite",body)).status,403);
+ assert.equal((await http("owner","POST","employees/invite",{...body,password:"incorrect-password-long"})).status,403);
+ const r=await http("owner","POST","employees/invite",body),data=await r.json();assert.equal(r.status,201,JSON.stringify(data));assert.match(data.invitationCode,/^[a-f0-9]{64}$/);
+ assert.equal((await http(null,"POST","enrollment/register",{email,password:pw,code:"1".repeat(64)})).status,400);
+ assert.equal(calls.length,0);
+ const reg=await http(null,"POST","enrollment/register",{email,password:pw,code:data.invitationCode});assert.equal(reg.status,202,await reg.text());assert.equal(calls.length,1);
+ await db.query("INSERT INTO auth.users(id,email,email_confirmed_at) VALUES($1,$2,now())",[newUser,email]);
+ const act=await http(null,"POST","enrollment/activate",{email,password:pw,code:data.invitationCode});assert.equal(act.status,200,await act.text());
+ const me=await execute(driver,newUser,{method:"GET",path:"/api/auth/me"});assert.equal(me.status,200);assert.equal(me.body.user.role,"staff");
+ await db.exec("SET ROLE authenticated");try{await assert.rejects(()=>db.query("SELECT public.accept_employee_invite($1)",[services.hash(data.invitationCode)]),/permission denied/);}finally{await db.exec("RESET ROLE");}
+});
+test("daily and weekly reports, provider retries, deduplication and scoped owner settings",async()=>{
+ const settings={version:0,active:true,daily_enabled:true,weekly_enabled:true,daily_time:"23:30",weekly_time:"23:30",weekly_day:0};
+ assert.equal(services.nextCutoff(Date.parse("2026-12-26T10:00:00Z"),"23:30"),"2026-12-26T23:30:00.000Z");
+ const opts={verifiedOwnerId:u.owner,mailConfig:cfg};
+ await reject("staff","GET","notifications");
+ const saved=await ok("owner","PUT","notifications/settings",settings,{},opts);assert.equal(saved.settings.daily_time,"23:30");
+ const now=Date.now(),cutoff=new Date(now-1000).toISOString();
+ await db.query("UPDATE dosely_data.email_report_settings SET daily_next=$1,weekly_next=$1 WHERE membership_id=$2",[cutoff,m.owner]);
+ const sent=[];const send=async(p,id)=>{sent.push({p,id});return "provider-"+id;};
+ assert.equal(await services.runReports(driver,{cfg,send,now}),2);
+ assert.equal(await services.runReports(driver,{cfg,send,now:now+1000}),0);
+ assert.equal(sent.length,2);assert.match(sent[0].p.text,/Net sales:/);assert.ok(sent.some(x=>x.p.subject.includes("Weekly")));
+ const r=await ok("owner","POST","notifications/send",{kind:"test",requestId:randomUUID()},{},opts);
+ assert.equal(await services.runReports(driver,{cfg,send:async()=>{throw new mail.MailError("temporary",true)},now:Date.now()+1000}),0);
+ assert.equal(await services.runReports(driver,{cfg,send,now:Date.now()+130000}),1);
+ assert.equal(await services.runReports(driver,{cfg,send,now:Date.now()+140000}),0);
+ assert.equal(sent.at(-1).id,r.id);
+ assert.equal((await ok("owner","GET","notifications",{}, {},opts)).latestDelivery.status,"accepted");
+});
+test("encrypted snapshots verify, wrong passphrases reject, exports are scoped, automatic backups deduplicate",async()=>{
+ await reject("staff","POST","backups/download",{passphrase:"testing-passphrase-long"});
+ const b=await ok("owner","POST","backups/download",{passphrase:"testing-passphrase-long"},{},{verifiedOwnerId:u.owner});
+ const snap=backup.openBackup(b.file,"testing-passphrase-long");assert.equal(snap.workspace.id,w);assert.ok(b.summary.sales>0);assert.ok(snap.tables.business_sales.length>0);
+ assert.throws(()=>backup.openBackup(b.file,"wrong-testing-passphrase"));
+ for(const type of ["sales","stock","expenses","suppliers"]){const data=await ok("owner","POST","backups/export",{type});assert.ok(data.csv.includes("\r\n"));}
+ const map=new Map(),storage={exists:async n=>map.has(n),put:async(n,b)=>map.set(n,b),list:async()=>[...map.keys()],remove:async n=>map.delete(n)};
+ const key="a".repeat(64);
+ assert.equal(await backup.autoBackup(driver,storage,key),true);assert.equal(await backup.autoBackup(driver,storage,key),false);
+ assert.equal(backup.openBackup([...map.values()][0],key).workspace.id,w);
+ const fn=createJobsHandler({secret:"x".repeat(40),driver,mailConfig:cfg,storage,backupKey:key});
+ assert.equal((await fn(new Request("https://test.invalid",{method:"POST"}))).status,401);
+ assert.equal((await fn(new Request("https://test.invalid",{method:"POST",headers:{"Authorization":"Bearer "+"x".repeat(40),"Content-Type":"application/json"},body:'{"kind":"backup"}'}))).status,200);
+});
+test("combined fresh install binds exactly one confirmed owner and restore plan imports into empty matching staging only",async()=>{
+ const staging=new PGlite();await staging.waitReady;
+ try{
+  await staging.exec("CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role BYPASSRLS; CREATE SCHEMA auth; CREATE TABLE auth.users(id uuid PRIMARY KEY,email text UNIQUE,email_confirmed_at timestamptz,raw_user_meta_data jsonb DEFAULT '{}'::jsonb); CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$SELECT NULLIF(current_setting('request.jwt.claim.sub',true),'')::uuid$$; GRANT USAGE ON SCHEMA auth TO anon,authenticated; GRANT EXECUTE ON FUNCTION auth.uid() TO anon,authenticated;");
+  const original=fs.readFileSync(path.join(dir,"setup/01-fresh-cloud.sql"),"utf8");
+  // Fresh owner bootstrap uses the authenticated owner id and never creates a password.
+  const fresh=original.replace("REPLACE_OWNER_EMAIL","owner@example.invalid").replace("REPLACE_PHARMACY_NAME","Test Pharmacy").replace("REPLACE_OWNER_FULL_NAME","Test owner");
+  await staging.query("INSERT INTO auth.users(id,email,email_confirmed_at) VALUES($1,$2,now())",[u.owner,"owner@example.invalid"]);
+  await staging.exec(fresh);
+  assert.equal((await staging.query("SELECT count(*)::int n FROM dosely_data.workspaces")).rows[0].n,1);
+  const snap=await services.txWork(driver,d=>backup.snapshot(d));
+  const parsed=JSON.parse(snap.body),restore=require("../cloud-core/restorePlan.cjs");
+  // A new workspace has a different ID; refuse it before any write.
+  await assert.rejects(()=>staging.exec(restore.plan(parsed)),/identical bound workspace/);await staging.exec("ROLLBACK");
+  // Exercise restore on a clean destination with explicitly provisioned
+  // original workspace/users/memberships, never by modifying production.
+  // Use a second in-memory database because the immutable live workspace
+  // cannot be switched.
+  const restoreDb=new PGlite();await restoreDb.waitReady;
+  try{
+   await restoreDb.exec("CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role BYPASSRLS; CREATE SCHEMA auth; CREATE TABLE auth.users(id uuid PRIMARY KEY,email text UNIQUE,email_confirmed_at timestamptz,raw_user_meta_data jsonb DEFAULT '{}'::jsonb); CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$SELECT NULLIF(current_setting('request.jwt.claim.sub',true),'')::uuid$$; GRANT USAGE ON SCHEMA auth TO anon,authenticated; GRANT EXECUTE ON FUNCTION auth.uid() TO anon,authenticated;");
+   for(const name of fs.readdirSync(path.join(dir,"tests/account-fixtures")).sort())await restoreDb.exec(fs.readFileSync(path.join(dir,"tests/account-fixtures",name),"utf8"));
+   await restoreDb.query("INSERT INTO public.workspaces(id,name) VALUES($1,$2)",[w,parsed.workspace.name]);await restoreDb.query("INSERT INTO public.workspace_settings(workspace_id) VALUES($1)",[w]);
+   for(const record of parsed.tables.users){const x=JSON.parse(record);await restoreDb.query("INSERT INTO auth.users(id,email,email_confirmed_at) VALUES($1,$2,now())",[x.id,x.email]);await restoreDb.query("INSERT INTO public.profiles(id,full_name) VALUES($1,$2)",[x.id,x.full_name]);}
+   for(const record of parsed.tables.memberships){const x=JSON.parse(record);await restoreDb.query("INSERT INTO public.memberships(id,workspace_id,user_id,employee_id,role,status) VALUES($1,$2,$3,$4,$5,$6)",[x.id,x.workspace_id,x.user_id,x.employee_id,x.role,x.status]);}
+   for(const name of fs.readdirSync(path.join(dir,"supabase/migrations")).sort()){if(name.startsWith("008"))await restoreDb.query("SELECT dosely_data.bind_pharmacy($1,$2)",[w,u.owner]);await restoreDb.exec(fs.readFileSync(path.join(dir,"supabase/migrations",name),"utf8"));}
+   await restoreDb.exec(restore.plan(parsed));
+   assert.equal((await restoreDb.query("SELECT count(*)::int n FROM dosely_data.business_sales")).rows[0].n,parsed.tables.business_sales.length);
+   assert.equal((await restoreDb.query("SELECT count(*)::int n FROM dosely_data.catalogue_batches")).rows[0].n,parsed.tables.catalogue_batches.length);
+   await assert.rejects(()=>restoreDb.exec(restore.plan(parsed)),/not empty/);await restoreDb.exec("ROLLBACK");
+  }finally{await restoreDb.close();}
+ }finally{await staging.close();}
+});

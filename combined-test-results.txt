@@ -1,0 +1,35 @@
+✔ API authenticated membership, isolation, roles, non-browser grants (3721.499511ms)
+✔ catalogue creation, search, duplicate handling, restock, expiry and audit (96.79443ms)
+✔ checkout, cash change, historical lines, redacted staff receipt and duplicate retry (58.515027ms)
+✔ invalid price, insufficient cash, expired product and failed second cart line cannot deduct stock (96.596682ms)
+✔ same stock requested by two checkouts, only one succeeds; no stock goes below zero (46.595204ms)
+✔ verified stock refund restores exactly once and reverses recorded revenue; refund-only leaves quantity unchanged (103.878675ms)
+✔ refund transaction rolls back all stock if any original expiry has been changed (315.953361ms)
+✔ all noncash payment types omit tender/change; staff only sees their own sales (64.831775ms)
+✔ supplier spending adds expense once; expense figures and financial summaries remain exact (79.523954ms)
+✔ physical stock count and cash reconciliation handle version and figure conflicts (55.990943ms)
+✔ purchase invoice, partial payment, settlement and stock receiving are atomic (68.611781ms)
+✔ customers, optional linking, role privacy and permission reauthentication (89.239662ms)
+✔ suspending a staff account immediately blocks all API operations (9.300268ms)
+✔ server SQL arguments are bound, identifiers and numeric text are preserved (0.767649ms)
+✔ HTTP verifies identity, blocks foreign origins, authenticates owner confirmation and protects invitation activation (65.36992ms)
+✔ daily and weekly reports, provider retries, deduplication and scoped owner settings (73.113055ms)
+✔ encrypted snapshots verify, wrong passphrases reject, exports are scoped, automatic backups deduplicate (186.454137ms)
+✔ combined fresh install binds exactly one confirmed owner and restore plan imports into empty matching staging only (4077.65864ms)
+✔ all business tables have RLS and no local password/session table survives (3368.574536ms)
+✔ cannot activate registration lock before binding (10.137878ms)
+✔ wrong owner rejected; intended verified owner binds only one pharmacy (28.29649ms)
+✔ anonymous and signed-in browsers cannot read or mutate private business data, or resolve arbitrary actors (4.143714ms)
+✔ backend actor resolution excludes outsiders, suspensions and unconfirmed users (13.502366ms)
+✔ case-insensitive duplicates, price calculation, invalid modes, negative quantities and revision guard (11.748533ms)
+✔ cash checkout, money precision, idempotency key and immutable sales history enforced in PG (6.600116ms)
+✔ rollback reverses inventory and ledger together; supplier spending views stay consistent (11.660492ms)
+✔ registration lock revokes both public and private owner creation, preserving existing accounts (3.453885ms)
+ℹ tests 27
+ℹ suites 0
+ℹ pass 27
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 9487.811791
