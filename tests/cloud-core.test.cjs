@@ -414,12 +414,17 @@ test("expired codes cannot create requests and rejecting a verified request bloc
 });
 
 test("public email verification waits for approval; private invitations grant only assigned role, and owner codes stay private",async()=>{
- const {createHandler}=require("../cloud-core/http.cjs"),svc=require("../cloud-core/cloudServices.cjs");
+ // Test the actual generated Edge bundle, not just the source modules.
+ const {default:bundle}=await import("../supabase/functions/_shared/core.mjs"),{createHandler}=bundle,svc=bundle;
  await db.query("DELETE FROM dosely_data.confirmation_limits WHERE scope=$1",["confirm:"+u.owner]);
- const password="Correct-password-12345",secret="ab".repeat(32),origin="https://dosely.dev",sent=[],identities=new Map(),links=new Map();
+ const password="Correct-password-12345",secret="ab".repeat(32),origin="https://dosely.dev",sent=[],identities=new Map(),links=new Map(),sessions=new Map();
  const auth={
-  verify:async()=>({id:u.owner,email:"owner@example.invalid",email_confirmed_at:new Date().toISOString()}),
-  reauthenticate:async()=>true,
+  verify:async token=>{
+   const userId=token==="x".repeat(32)?u.owner:sessions.get(token);
+   if(!userId)return null;
+   return (await db.query("SELECT id,email,email_confirmed_at FROM auth.users WHERE id=$1",[userId])).rows[0];
+  },
+  reauthenticate:async(email,pw,id)=>pw===password&&id===u.owner,
   enrollmentIdentity:async(email)=>{
    let id=identities.get(email);if(!id){id=randomUUID();identities.set(email,id);await db.query("INSERT INTO auth.users(id,email) VALUES($1,$2)",[id,email]);}
    const tokenHash=svc.hash(email+randomUUID());links.set(tokenHash,id);return {id,tokenHash,verified:false};
@@ -431,6 +436,13 @@ test("public email verification waits for approval; private invitations grant on
   const r=await handler(new Request(origin+"/api/"+path,{method:"POST",headers:{"content-type":"application/json",...(owner?{authorization:"Bearer "+"x".repeat(32)}:{})},body:JSON.stringify(body)}));
   return {status:r.status,body:await r.json()};
  };
+ const session=async id=>{
+  const token=svc.hash(id);sessions.set(token,id);
+  const r=await handler(new Request(origin+"/functions/v1/dosely-api/api/auth/me",{headers:{authorization:"Bearer "+token}}));
+  return {status:r.status,body:await r.json()};
+ };
+ const release=await handler(new Request(origin+"/functions/v1/dosely-api/api/release"));
+ assert.equal(release.status,200);assert.deepEqual(await release.json(),{release:"registration-approval-hotfix-014",ready:true,schema:{alert_reads:true,enrollment:true,approval_recovery:true}});
  const payload=email=>({email,password,fullName:"New Person",phone:"+233201234567"});
  const verification=()=>sent.at(-1).text.match(/https:\/\/dosely\.dev\/#verify=([a-f0-9]{64})/)[1];
  const invite=()=>sent.at(-1).text.match(/https:\/\/dosely\.dev\/#invite=([a-f0-9]{64})/)[1];
@@ -448,7 +460,29 @@ test("public email verification waits for approval; private invitations grant on
  assert.equal((await ok("owner","GET","employees")).snapshot.invitations.find(x=>x.id===row.id).status,"awaiting_approval");
  assert.equal((await call("employees/approve",{password,targetId:row.id,role:"owner"},true)).status,400);
  assert.equal((await call("employees/approve",{password,targetId:row.id,role:"manager"},true)).status,200);
- assert.equal((await execute(driver,applicantId,{method:"GET",path:"/api/auth/me"})).body.user.role,"manager");
+ assert.equal((await session(applicantId)).body.user.role,"manager");
+ assert.equal((await execute(driver,applicantId,{method:"GET",path:"/api/employees"})).status,403);
+ // Public applicant: Auth confirmation succeeds, but the Edge completion call
+ // never reaches the server. Owner sees the recovered request without a retry.
+ const lost="public-recovery@example.invalid";
+ assert.equal((await call("enrollment/signup",payload(lost))).status,202);
+ const lostId=identities.get(lost);
+ assert.equal((await ok("owner","GET","employees")).snapshot.invitations.some(x=>x.email===lost),false);
+ await auth.confirmEnrollment(verification());
+ // Independent stock failure must not hide the approval queue or bell.
+ const brokenDriver={transaction:fn=>db.transaction(tx=>fn({query:(sql,args)=>sql.includes("FROM business_refunds r JOIN business_sales")?tx.query("SELECT * FROM dosely_data.nonexistent_alert_test"):tx.query(sql,args)}))};
+ const partial=await execute(brokenDriver,u.owner,{method:"GET",path:"/api/alerts",query:{kind:"approvals"}});
+ assert.equal(partial.status,200);assert.equal(partial.body.counts.approvals,1);assert.equal(partial.body.unreadCounts.approvals,1);assert.match(partial.body.errors.refunds,/42P01/);
+ const recovered=(await ok("owner","GET","employees")).snapshot.invitations.find(x=>x.email===lost);
+ assert.equal(recovered.status,"awaiting_approval");
+ assert.equal((await session(lostId)).status,401);
+ assert.equal((await call("employees/approve",{password,targetId:recovered.id,role:"staff"},true)).status,200);
+ assert.equal((await session(lostId)).body.user.role,"staff");
+ assert.equal((await execute(driver,lostId,{method:"GET",path:"/api/employees"})).status,403);
+ // Verified Auth user with no signup record cannot be silently enrolled.
+ const unattached=randomUUID();await db.query("INSERT INTO auth.users(id,email,email_confirmed_at) VALUES($1,$2,now())",[unattached,"not-an-applicant@example.invalid"]);
+ assert.equal((await session(unattached)).status,401);
+ assert.equal((await ok("owner","GET","employees")).snapshot.invitations.some(x=>x.email==="not-an-applicant@example.invalid"),false);
  const staffEmail="direct-new@example.invalid";
  const staffInvite=await call("employees/direct-invite",{password,email:staffEmail,role:"staff"},true);
  assert.equal(staffInvite.status,201);assert.equal(staffInvite.body.invitationCode,undefined);assert.equal(staffInvite.body.privateToken,undefined);
@@ -457,7 +491,14 @@ test("public email verification waits for approval; private invitations grant on
  assert.equal((await call("enrollment/signup",{...payload(staffEmail),invite:token})).status,202);
  const staffId=identities.get(staffEmail);assert.equal((await execute(driver,staffId,{method:"GET",path:"/api/auth/me"})).status,403);
  assert.equal((await call("enrollment/confirm",{tokenHash:verification()})).status,200);
- assert.equal((await execute(driver,staffId,{method:"GET",path:"/api/auth/me"})).body.user.role,"staff");
+ assert.equal((await session(staffId)).body.user.role,"staff");
+ const managerEmail="private-manager@example.invalid";
+ assert.equal((await call("employees/direct-invite",{password,email:managerEmail,role:"manager"},true)).status,201);
+ const managerToken=invite();
+ assert.equal((await call("enrollment/signup",{...payload(managerEmail),invite:managerToken,role:"owner"})).status,400);
+ assert.equal((await call("enrollment/signup",{...payload(managerEmail),invite:managerToken})).status,202);
+ assert.equal((await call("enrollment/confirm",{tokenHash:verification()})).status,200);
+ assert.equal((await session(identities.get(managerEmail))).body.user.role,"manager");
  assert.equal((await ok("owner","GET","alerts")).counts.approvals,0);
  const ownerEmail="coowner-new@example.invalid";
  const ownerInvite=await call("employees/direct-invite",{password,email:ownerEmail,role:"owner"},true);
@@ -469,7 +510,7 @@ test("public email verification waits for approval; private invitations grant on
  assert.equal((await call("enrollment/signup",{...payload(ownerEmail),invite:ownerToken,code:ownerInvite.body.invitationCode})).status,202);
  const id=identities.get(ownerEmail);
  assert.equal((await call("enrollment/confirm",{tokenHash:verification()})).status,200);
- assert.equal((await execute(driver,id,{method:"GET",path:"/api/auth/me"})).body.user.role,"owner");
+ assert.equal((await session(id)).body.user.role,"owner");
  assert.equal((await execute(driver,id,{method:"GET",path:"/api/employees"})).status,200);
  const expiredEmail="expired-owner@example.invalid";
  const exp=await call("employees/direct-invite",{password,email:expiredEmail,role:"owner"},true);

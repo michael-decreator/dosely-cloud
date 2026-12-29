@@ -1973,48 +1973,70 @@ var require_alerts = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 				order: "created_at DESC,id DESC"
 			}
 		};
-		const counts = {}, unreadCounts = {};
-		for (const [key, { sql, args }] of Object.entries(queries)) {
+		const counts = {}, unreadCounts = {}, errors = {};
+		let rows = [], pages = 1, currentPage = 1;
+		async function group(key, fn) {
+			await db.prepare("SAVEPOINT dosely_alert_group").run();
+			try {
+				await fn();
+				await db.prepare("RELEASE SAVEPOINT dosely_alert_group").run();
+			} catch (e) {
+				await db.prepare("ROLLBACK TO SAVEPOINT dosely_alert_group").run();
+				await db.prepare("RELEASE SAVEPOINT dosely_alert_group").run();
+				delete counts[key];
+				delete unreadCounts[key];
+				const code = typeof e.code === "string" && /^[A-Z0-9]{5}$/.test(e.code) ? e.code : "INTERNAL";
+				console.error("Dosely alert group failed", key, code);
+				errors[key] = [
+					"42P01",
+					"42883",
+					"42703",
+					"42501"
+				].includes(code) ? "Cloud database update or permissions need attention (" + code + ")." : "This alert type could not be loaded (" + code + "). Retry or check Edge Function logs.";
+			}
+		}
+		if (auth.user.role === "owner") await group("approvals", async () => {
+			await db.prepare("SELECT dosely_data.reconcile_verified_public_requests(?::uuid)").get(auth.user.id);
+			const { result } = await db.prepare("SELECT dosely_data.employee_approval_alerts(?::uuid,?::integer) result").get(auth.user.id, kind === "approvals" ? page : 1);
+			counts.approvals = result.count;
+			unreadCounts.approvals = result.unread;
+			if (kind === "approvals") {
+				rows = result.rows;
+				pages = result.pages;
+				currentPage = result.page;
+			}
+		});
+		for (const [key, { sql, args, order }] of Object.entries(queries)) await group(key, async () => {
 			const r = await db.prepare("SELECT COUNT(*) n,COUNT(*) FILTER(WHERE NOT EXISTS(SELECT 1 FROM alert_reads r WHERE r.workspace_id=? AND r.user_id=? AND r.kind=? AND r.alert_key=q.alert_key)) unread FROM (" + sql + ") q").get(w, auth.user.id, key, ...args);
 			counts[key] = r.n;
 			unreadCounts[key] = r.unread;
-		}
-		if (auth.user.role === "owner") {
-			const { result } = await db.prepare("SELECT dosely_data.employee_approval_alerts(?::uuid,?) result").get(auth.user.id, kind === "approvals" ? page : 1);
-			counts.approvals = result.count;
-			unreadCounts.approvals = result.unread;
-			if (kind === "approvals") return {
-				counts,
-				unreadCounts,
-				today,
-				until,
-				refundSince,
-				kind,
-				page: result.page,
-				pages: result.pages,
-				rows: result.rows
-			};
-		}
-		const pages = kind === "summary" ? 1 : Math.max(1, Math.ceil(counts[kind] / PAGE_SIZE)), currentPage = Math.min(page, pages);
-		const query = queries[kind];
+			if (kind === key) {
+				pages = Math.max(1, Math.ceil(counts[key] / PAGE_SIZE));
+				currentPage = Math.min(page, pages);
+				rows = await db.prepare("SELECT q.*,EXISTS(SELECT 1 FROM alert_reads r WHERE r.workspace_id=? AND r.user_id=? AND r.kind=? AND r.alert_key=q.alert_key) AS is_read FROM (" + sql + ") q ORDER BY " + order + " LIMIT ? OFFSET ?").all(w, auth.user.id, key, ...args, PAGE_SIZE, (currentPage - 1) * PAGE_SIZE);
+			}
+		});
 		return {
 			counts,
 			unreadCounts,
+			errors,
 			today,
 			until,
 			refundSince,
 			kind,
 			page: currentPage,
 			pages,
-			rows: query ? await db.prepare("SELECT q.*,EXISTS(SELECT 1 FROM alert_reads r WHERE r.workspace_id=? AND r.user_id=? AND r.kind=? AND r.alert_key=q.alert_key) AS is_read FROM (" + query.sql + ") q ORDER BY " + query.order + " LIMIT ? OFFSET ?").all(w, auth.user.id, kind, ...query.args, PAGE_SIZE, (currentPage - 1) * PAGE_SIZE) : []
+			rows
 		};
 	}
 	async function markRead(db, auth, body) {
 		if (typeof body.read !== "boolean" || typeof body.key !== "string" || body.key.length > 300 || body.kind === "summary") throw new CatalogueError(400, "Invalid alert update.");
-		if (!(await getAlerts(db, auth, {
+		const data = await getAlerts(db, auth, {
 			kind: body.kind,
 			page: body.page
-		})).rows.some((r) => r.alert_key === body.key)) throw new CatalogueError(409, "Alert changed. Refresh alerts and try again.");
+		});
+		if (data.errors[body.kind]) throw new CatalogueError(503, data.errors[body.kind]);
+		if (!data.rows.some((r) => r.alert_key === body.key)) throw new CatalogueError(409, "Alert changed. Refresh alerts and try again.");
 		if (body.read) await db.prepare("INSERT INTO alert_reads(workspace_id,user_id,kind,alert_key) VALUES(?,?,?,?) ON CONFLICT DO NOTHING").run(auth.workspace.id, auth.user.id, body.kind, body.key);
 		else await db.prepare("DELETE FROM alert_reads WHERE workspace_id=? AND user_id=? AND kind=? AND alert_key=?").run(auth.workspace.id, auth.user.id, body.kind, body.key);
 		return getAlerts(db, auth, {
@@ -2176,6 +2198,7 @@ var require_cloudServices = /* @__PURE__ */ __commonJSMin(((exports, module) => 
 	async function employee(d, a, action, body, verifiedOwnerId, inviteSecret) {
 		if (a.user.role !== "owner") fail(403, "Owner access required.");
 		if (action !== "list" && verifiedOwnerId !== a.user.id) fail(403, "Confirm your current owner password.");
+		if (action === "list") await d.prepare("SELECT dosely_data.reconcile_verified_public_requests(?::uuid)").get(a.user.id);
 		const p = {};
 		let code, privateToken;
 		if (action === "invite" || action === "direct-invite") p.reason = "New employee invitation";
@@ -2867,7 +2890,13 @@ var require_dispatch = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 				"57014"
 			].includes(e.code)) return error(503, "Another operation is updating this pharmacy. Retry the same request.");
 			if (driver.onError) driver.onError(e);
-			return error(500, "Operation could not be completed. Refresh and try again.");
+			const code = typeof e.code === "string" && /^[A-Z0-9]{5}$/.test(e.code) ? e.code : "INTERNAL";
+			if ([
+				"42P01",
+				"42883",
+				"42703"
+			].includes(code)) return error(503, "Cloud database update required (" + code + "). Check the Dosely deployment.");
+			return error(500, "Operation could not be completed (" + code + "). Refresh and check the cloud logs if it persists.");
 		}
 	}
 	module.exports = {
@@ -2965,6 +2994,27 @@ var require_http = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 			try {
 				const body = req.method === "GET" ? {} : await parseBody(req);
 				const query = Object.fromEntries(url.searchParams);
+				if (path === "/api/release" && req.method === "GET") {
+					const release = "registration-approval-hotfix-014";
+					try {
+						const schema = await services.txWork(driver, (d) => d.prepare(`SELECT
+      to_regclass('dosely_data.alert_reads') IS NOT NULL AS alert_reads,
+      to_regprocedure('dosely_data.complete_enrollment(uuid)') IS NOT NULL AS enrollment,
+      to_regprocedure('dosely_data.reconcile_verified_public_requests(uuid)') IS NOT NULL AS approval_recovery`).get());
+						const ready = Object.values(schema).every(Boolean);
+						return response(ready ? 200 : 503, {
+							release,
+							ready,
+							schema
+						});
+					} catch {
+						return response(503, {
+							release,
+							ready: false,
+							message: "Database connection or permissions unavailable."
+						});
+					}
+				}
 				const enrollmentResult = async (id) => (await services.txWork(driver, (d) => d.prepare("SELECT dosely_data.complete_enrollment(?::uuid) result").get(id))).result;
 				const registrationMessage = (status) => status === "active" ? "Email verified. Your account is active. You can sign in now." : status === "awaiting_approval" ? "Email verified. Your request is waiting for owner approval." : status === "expired" ? "Your invitation or request has expired. Ask the owner for a new invitation, or apply again as an employee." : "Email verified. No active application was found. Return to the signup page.";
 				if (path === "/api/enrollment/signup" && req.method === "POST") {
@@ -3131,7 +3181,9 @@ var require_http = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 				return response(result.status, result.body);
 			} catch (e) {
 				if (e instanceof CatalogueError) return err(e.status, e.message);
-				return err(503, "Cloud request could not be confirmed. Retry the same request if a transaction was pending.");
+				const code = typeof e.code === "string" && /^[A-Z0-9]{5}$/.test(e.code) ? e.code : "INTERNAL";
+				console.error("Dosely HTTP operation failed", req.method, code);
+				return err(503, "Cloud request could not be confirmed (" + code + "). Retry the same request if a transaction was pending.");
 			}
 		};
 	}

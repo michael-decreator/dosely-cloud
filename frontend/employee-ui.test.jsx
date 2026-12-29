@@ -18,7 +18,7 @@ beforeEach(()=>{
     switch(url){
       case "/api/auth/me": return active?json({...session,user:{...session.user,role}}):json({message:"Unauthorized"},401);
       case "/api/cloud-health":return json({status:"success"});
-      case "/api/employees":return json({status:"success",snapshot:null,refreshedAt:null});
+      case "/api/employees":return json({status:"success",snapshot,refreshedAt:Date.now()});
       case "/api/employees/refresh":return json({status:"success",snapshot,refreshedAt:Date.now(),message:"Employee directory refreshed."});
       case "/api/employees/direct-invite":{
         expect(data.reason).toBeUndefined();
@@ -46,10 +46,8 @@ async function openEmployees(u){
  render(<App/>);
  await screen.findByRole("heading",{name:"Welcome, Test."});
  await u.click(screen.getByRole("button",{name:"Employees",exact:true}));
- await screen.findByText("No employee directory loaded.",{exact:false});
+ await screen.findByRole("heading",{name:/Incoming employee requests/});
  await u.click(screen.getByRole("button",{name:"Refresh from cloud"}));
- await u.type(screen.getByLabelText("Your owner password"),pw);
- await u.click(screen.getByRole("button",{name:"Refresh employee directory"}));
  await screen.findByText("Test Staff",{exact:true});
 }
 test("owner refreshes directory, filters, creates invitation and receives code",async()=>{
@@ -104,7 +102,7 @@ vi.mock("@supabase/supabase-js",()=>({createClient:()=>({auth:{getSession:async(
 test("pending approval tab shows verified employee after code expiry and owner can approve",async()=>{
  snapshot.invitations=[{id:"i",employeeId:"EMP003",fullName:"Waiting Employee",email:"awaiting@example.test",role:"staff",status:"awaiting_approval",expiresAt:new Date(Date.now()-60000).toISOString(),requestedAt:new Date().toISOString()}];
  const u=userEvent.setup();await openEmployees(u);
- await u.click(screen.getByRole("button",{name:"Pending approvals (1)"}));
+ await screen.findByRole("heading",{name:"Incoming employee requests (1)"});
  await screen.findByText("Waiting Employee");
  await u.click(screen.getByRole("button",{name:"Approve Waiting Employee"}));
  expect(screen.queryByLabelText("Reason for change")).toBeNull();

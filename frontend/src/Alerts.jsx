@@ -24,7 +24,7 @@ export function useAlerts({active,revision,scope}){
    busy=true;controller=new AbortController();
    try{
     const result=await api("/api/alerts?kind="+requestKind+"&page="+requestPage,{signal:controller.signal});
-    if(!result.counts||!Array.isArray(result.rows)||!groups.every(g=>Number.isSafeInteger(result.counts[g.kind])&&result.counts[g.kind]>=0))throw new Error("Invalid alert response.");
+    if(!result.counts||!Array.isArray(result.rows)||!groups.every(g=>result.errors?.[g.kind]||Number.isSafeInteger(result.counts[g.kind])&&result.counts[g.kind]>=0))throw new Error("Invalid alert response.");
     if(alive){setResponse({scope,key,result});setFailure(null);}
    }catch(e){if(alive)setFailure({scope,key,message:e.message});}
    finally{busy=false;}
@@ -41,26 +41,28 @@ export function useAlerts({active,revision,scope}){
   try{const result=await api("/api/alerts/read",{method:"POST",body:{kind, page:recent?.page||page,key:row.alert_key,read:!row.is_read}});setResponse({scope,key,result});setRefresh(v=>v+1);}
   catch(e){setUpdateError(e.message);}finally{setUpdating(false);}
  }
- return {mark,updating,updateError,unreadCounts:recent?.unreadCounts,data:response?.key===key&&!failed?response.result:null,counts:failed?null:recent?.counts??null,error:failed,kind,page,
+ const current=response?.key===key&&!failed?response.result:null;
+ return {mark,updating,updateError,unreadCounts:failed?null:recent?.unreadCounts,data:current,counts:failed?null:recent?.counts??null,error:failed||current?.errors?.[kind]||"",partialError:!!Object.keys(recent?.errors||{}).length,kind,page,
   setKind:k=>{setKind(k);setPage(1);},setPage,reload:()=>setRefresh(v=>v+1)};
 }
 
 export function AlertButton({alerts,active,onClick}){
  const tally=alerts.unreadCounts||alerts.counts;
  const total=tally?Object.values(tally).reduce((n,x)=>n+x,0):null;
- return <button type="button" className={"ds-alert-button"+(active?" is-active":"")} aria-label={total===null?"Alerts":`Alerts, ${total} unread alerts`} aria-current={active?"page":undefined} title={alerts.error?"Alerts could not be refreshed":"Open alerts"} onClick={onClick}>
-  <Icon name="bell" size={20}/><span>Alerts</span>{total!==null?<span className={"ds-alert-count"+(total?" has-alerts":"")}>{total>99?"99+":total}</span>:alerts.error?<span className="ds-alert-count has-alerts">!</span>:null}
+ return <button type="button" className={"ds-alert-button"+(active?" is-active":"")} aria-label={total===null?"Alerts":`Alerts, ${total} unread alerts`} aria-current={active?"page":undefined} title={alerts.error||alerts.partialError?"Some alerts could not be refreshed":"Open alerts"} onClick={onClick}>
+  <Icon name="bell" size={20}/><span>Alerts</span>{total!==null?<span className={"ds-alert-count"+(total?" has-alerts":"")}>{total>99?"99+":total}{alerts.partialError?" + !":""}</span>:alerts.error?<span className="ds-alert-count has-alerts">!</span>:null}
  </button>;
 }
 const dateTime=v=>new Date(v).toLocaleString(undefined,{timeZone:"Africa/Accra",dateStyle:"medium",timeStyle:"short"});
-export default function Alerts({alerts,navigate,canInventory}){
+export default function Alerts({alerts,navigate,canInventory,isOwner}){
  const {data,counts,error,kind,setKind,setPage,reload}=alerts;
- const visibleGroups=counts?.approvals!==undefined||kind==="approvals"?[...groups,approvalGroup]:groups;
+ const visibleGroups=isOwner||counts?.approvals!==undefined||kind==="approvals"?[...groups,approvalGroup]:groups;
  const readCell=row=><td>{row.alert_key&&alerts.mark&&<button className="text-link" type="button" disabled={alerts.updating} onClick={()=>alerts.mark(row)}>{row.is_read?"Mark unread":"Mark read"}</button>}</td>;
  const group=visibleGroups.find(g=>g.kind===kind)||groups[0];
  return <section className="ds-alerts-page">
    <div className="ds-alerts-heading"><div><h1>Alerts</h1><p className="muted">Stock, refund and account activity for your business.</p></div><button type="button" className="secondary-button" onClick={reload}>Refresh alerts</button></div>
-   <div className="ds-alerts-groups" aria-label="Alert types">{visibleGroups.map(g=><button key={g.kind} type="button" className={"panel ds-alert-summary "+g.kind+(kind===g.kind?" selected":"")} aria-pressed={kind===g.kind} onClick={()=>setKind(g.kind)}><span className="ds-alert-summary-icon"><Icon name={g.icon} size={20}/></span><span>{g.label}</span><strong>{counts?.[g.kind]??"—"}</strong>{alerts.unreadCounts&&<small>{alerts.unreadCounts[g.kind]??0} unread</small>}<small>{g.detail}</small></button>)}</div>
+   <div className="ds-alerts-groups" aria-label="Alert types">{visibleGroups.map(g=><button key={g.kind} type="button" className={"panel ds-alert-summary "+g.kind+(kind===g.kind?" selected":"")} aria-pressed={kind===g.kind} onClick={()=>setKind(g.kind)}><span className="ds-alert-summary-icon"><Icon name={g.icon} size={20}/></span><span>{g.label}</span><strong>{counts?.[g.kind]??"—"}</strong>{alerts.unreadCounts?.[g.kind]!==undefined&&<small>{alerts.unreadCounts[g.kind]} unread</small>}<small>{g.detail}</small></button>)}</div>
+   {alerts.partialError&&<p className="notice notice-error" role="status">Some alert types are unavailable. Select a type to see its status; employee requests can also be reviewed in Employee management.</p>}
    <section className="panel ds-alert-list">
     <div className="ds-alert-list-heading"><div><h2>{group.label}</h2><p className="muted">{kind==="expiry"?"Check printed dates before issuing medicines. Do not sell expired stock.":group.detail}</p></div></div>
     {alerts.updateError&&<div className="notice notice-error" role="alert">{alerts.updateError}</div>}

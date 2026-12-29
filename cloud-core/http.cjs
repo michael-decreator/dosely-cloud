@@ -36,6 +36,18 @@ function createHandler({driver,auth,origin,mailConfig=mail.config(),send=mail.se
   try{
    const body=req.method==="GET"?{}:await parseBody(req);
    const query=Object.fromEntries(url.searchParams);
+   // Public, read-only release probe: no account data, database URL or secret.
+   if(path==="/api/release"&&req.method==="GET"){
+    const release="registration-approval-hotfix-014";
+    try{
+     const schema=await services.txWork(driver,d=>d.prepare(`SELECT
+      to_regclass('dosely_data.alert_reads') IS NOT NULL AS alert_reads,
+      to_regprocedure('dosely_data.complete_enrollment(uuid)') IS NOT NULL AS enrollment,
+      to_regprocedure('dosely_data.reconcile_verified_public_requests(uuid)') IS NOT NULL AS approval_recovery`).get());
+     const ready=Object.values(schema).every(Boolean);
+     return response(ready?200:503,{release,ready,schema});
+    }catch{return response(503,{release,ready:false,message:"Database connection or permissions unavailable."});}
+   }
    const enrollmentResult=async id=>(await services.txWork(driver,d=>d.prepare("SELECT dosely_data.complete_enrollment(?::uuid) result").get(id))).result;
    const registrationMessage=status=>status==="active"?"Email verified. Your account is active. You can sign in now.":status==="awaiting_approval"?"Email verified. Your request is waiting for owner approval.":status==="expired"?"Your invitation or request has expired. Ask the owner for a new invitation, or apply again as an employee.":"Email verified. No active application was found. Return to the signup page.";
    if(path==="/api/enrollment/signup"&&req.method==="POST"){
@@ -136,7 +148,9 @@ function createHandler({driver,auth,origin,mailConfig=mail.config(),send=mail.se
    // Owner-only latest backup status. No storage credential is sent to browser.
    if(path==="/api/auth/me"&&result.status===200)result.body.mode="cloud";
    return response(result.status,result.body);
-  }catch(e){if(e instanceof CatalogueError)return err(e.status,e.message);return err(503,"Cloud request could not be confirmed. Retry the same request if a transaction was pending.");}
+  }catch(e){if(e instanceof CatalogueError)return err(e.status,e.message);const code=typeof e.code==="string"&&/^[A-Z0-9]{5}$/.test(e.code)?e.code:"INTERNAL";
+   console.error("Dosely HTTP operation failed",req.method,code);
+   return err(503,"Cloud request could not be confirmed ("+code+"). Retry the same request if a transaction was pending.");}
  };
 }
 function createJobsHandler({secret,driver,mailConfig=mail.config(),send=mail.send,storage,backupKey}){

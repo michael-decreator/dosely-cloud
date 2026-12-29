@@ -39,7 +39,10 @@ export async function api(path,{method="GET",body,signal}={}){
    headers:{apikey:key,...(accessToken?{Authorization:"Bearer "+accessToken}:{}),...(body===undefined?{}:{"Content-Type":"application/json"})},
    ...(body===undefined?{}:{body:JSON.stringify(body)})});
   const data=await response.json().catch(()=>null);
-  if(!response.ok)throw new ApiError(data?.message||"Cloud request could not be completed.",response.status);
+  if(!response.ok){
+   if(response.status===404&&["/api/employees/direct-invite","/api/employees/approve","/api/enrollment/signup","/api/alerts/read"].includes(path))throw new ApiError("This operation is missing from the deployed cloud backend. Deploy the latest Dosely API to the same Supabase project.",404);
+   throw new ApiError(data?.message||"Cloud request could not be completed.",response.status);
+  }
   if(!data||typeof data!=="object")throw new ApiError("Unexpected cloud response.",503);
   return data;
  }catch(e){

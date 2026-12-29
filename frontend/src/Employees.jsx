@@ -30,6 +30,7 @@ export default function Employees({ initialTab = "employees", onChanged }) {
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [directoryError,setDirectoryError]=useState("");
   const [message, setMessage] = useState("");
   const [warning, setWarning] = useState("");
   const [inviteCode, setInviteCode] = useState("");
@@ -37,23 +38,24 @@ export default function Employees({ initialTab = "employees", onChanged }) {
   const [roleFilter, setRoleFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
 
-  const generation=useRef(0), mutating=useRef(false), formSection=useRef(null);
+  const generation=useRef(0), mutating=useRef(false), formSection=useRef(null), approvalSection=useRef(null), refreshDirectory=useRef(null);
   useEffect(() => {
     let alive=true,controller;
-    async function load(initial=false){
+    async function load(){
       if(mutating.current)return;
       const ticket=++generation.current;
       controller?.abort();controller=new AbortController();
       try{
         const data=await api("/api/employees",{signal:controller.signal});
-        if(alive&&ticket===generation.current)setDirectory(data);
-      }catch(err){if(alive&&ticket===generation.current&&initial)setError(err.message);}
+        if(!data.snapshot||!Array.isArray(data.snapshot.invitations))throw new Error("Employee directory unavailable. Check the cloud deployment.");
+        if(alive&&ticket===generation.current){setDirectory(data);setDirectoryError("");}
+      }catch(err){if(alive&&ticket===generation.current)setDirectoryError(err.message);}
       finally{if(alive&&ticket===generation.current)setLoading(false);}
     }
-    load(true);
+    refreshDirectory.current=load;load();
     const refresh=()=>load(), timer=setInterval(refresh,30000);
     window.addEventListener("focus",refresh);window.addEventListener("online",refresh);
-    return()=>{alive=false;controller?.abort();clearInterval(timer);window.removeEventListener("focus",refresh);window.removeEventListener("online",refresh);};
+    return()=>{alive=false;refreshDirectory.current=null;controller?.abort();clearInterval(timer);window.removeEventListener("focus",refresh);window.removeEventListener("online",refresh);};
   }, []);
   useEffect(() => { setTab(initialTab); }, [initialTab]);
   useEffect(()=>{if(form)formSection.current?.scrollIntoView?.({block:"start",behavior:"smooth"});},[form]);
@@ -67,7 +69,8 @@ export default function Employees({ initialTab = "employees", onChanged }) {
     (roleFilter === "all" || item.role === roleFilter) &&
     (statusFilter === "all" || item.status === statusFilter)), [employees,query,roleFilter,statusFilter]);
   const pending=invitations.filter(i=>i.status==="awaiting_approval");
-  const filteredInvitations = invitations.filter(i=>match(i)&&(tab!=="pending"||i.status==="awaiting_approval"));
+  const filteredInvitations = invitations.filter(i=>match(i)&&i.status!=="awaiting_approval");
+  const review=()=>{setTab("pending");setQuery("");approvalSection.current?.scrollIntoView?.({block:"start",behavior:"smooth"});};
 
   function open(kind, item = null) {
     setForm({ kind,item });
@@ -97,7 +100,7 @@ export default function Employees({ initialTab = "employees", onChanged }) {
     setBusy(true); setError(""); setMessage(""); setWarning("");
     try {
       const data = await api("/api/employees/" + (form.kind==="invite"?"direct-invite":form.kind), { method:"POST", body });
-      setDirectory(data);
+      setDirectory(data);setDirectoryError("");
       onChanged?.();
       setMessage(data.message);
       setWarning(data.warning || "");
@@ -127,7 +130,7 @@ export default function Employees({ initialTab = "employees", onChanged }) {
     <div className="welcome">
       <div><h1>Employee management</h1><p className="muted">Manage staff accounts, invitations and access.</p></div>
       <div className="employee-actions">
-        <button className="secondary-button" disabled={busy || loading} onClick={() => open("refresh")}>Refresh from cloud</button>
+        <button className="secondary-button" disabled={busy || loading} onClick={() => refreshDirectory.current?.()}>Refresh from cloud</button>
         <button className="primary-button employee-primary" disabled={busy || loading} onClick={() => open("invite")}>Add employee</button>
       </div>
     </div>
@@ -135,6 +138,18 @@ export default function Employees({ initialTab = "employees", onChanged }) {
     {error && <div className="notice notice-error" role="alert">{error}</div>}
     {message && <div className="notice notice-success" role="status">{message}</div>}
     {warning && <div className="notice notice-error" role="alert">{warning}</div>}
+
+    <section className="panel employee-approval-panel" ref={approvalSection} aria-labelledby="approval-heading">
+      <div className="section-heading"><div><h2 id="approval-heading">Incoming employee requests {directory.snapshot&&!directoryError? `(${pending.length})`:""}</h2>
+        <p className="muted">Review email-verified applicants and choose their Staff or Manager role before granting access.</p></div>
+        <button className="secondary-button" disabled={busy||loading} onClick={()=>refreshDirectory.current?.()}>Refresh requests</button>
+      </div>
+      {directoryError&&<div className="notice notice-error" role="alert">Could not refresh requests. {directoryError} {directory.snapshot?"Showing the last successful snapshot.":""}</div>}
+      {!directory.snapshot?(loading?<p role="status">Loading incoming requests…</p>:<p className="muted">Request count unavailable. Refresh requests to try again.</p>):pending.length===0?<p className="muted">{directoryError?"No requests in the last successful snapshot.":"No verified employees awaiting approval."}</p>:
+        <div className="employee-scroll"><table className="employee-table"><thead><tr><th>Name / email / phone</th><th>Requested at</th><th>Status</th><th>Actions</th></tr></thead><tbody>
+          {pending.map(i=><tr key={i.id}><td><strong>{i.fullName}</strong><small>{i.email}</small>{i.phone&&<small>{i.phone}</small>}</td><td>{dateText(i.requestedAt)}</td><td><Badge value={i.status}/></td><td><div className="employee-actions"><button className="primary-button employee-primary" disabled={busy||!!directoryError} aria-label={`Approve ${i.fullName}`} onClick={()=>open("approve",i)}>Approve</button><button className="secondary-button" disabled={busy||!!directoryError} aria-label={`Reject ${i.fullName}`} onClick={()=>open("cancel",i)}>Reject</button></div></td></tr>)}
+        </tbody></table></div>}
+    </section>
 
     {inviteCode && <section className="panel invite-code-panel">
       <h2>Owner verification code</h2>
@@ -177,15 +192,15 @@ export default function Employees({ initialTab = "employees", onChanged }) {
       <div className="summary-grid">
         <article className="panel summary-panel"><MetricIcon label="Team members"/><p>Team members</p><strong>{employees.length}</strong><span>Includes the owner</span></article>
         <article className="panel summary-panel"><MetricIcon label="Active accounts"/><p>Active accounts</p><strong className="positive">{employees.filter(e=>e.status==="active").length}</strong><span>Last verified directory</span></article>
-        <article className="panel summary-panel"><MetricIcon label="Pending invitations"/><p>Pending invitations</p><strong>{invitations.filter(i=>i.status==="pending" && Date.parse(i.expiresAt)>Date.now()).length+pending.length}</strong><span>{pending.length? <button className="text-link" onClick={()=>setTab("pending")}>Review {pending.length} awaiting approval</button>:"Awaiting employee response"}</span></article>
+        <article className="panel summary-panel"><MetricIcon label="Pending invitations"/><p>Pending invitations</p><strong>{invitations.filter(i=>i.status==="pending" && Date.parse(i.expiresAt)>Date.now()).length+pending.length}</strong><span>{pending.length? <button className="text-link" onClick={review}>Review {pending.length} awaiting approval</button>:"Awaiting employee response"}</span></article>
       </div>
       <section className="panel employee-table-panel">
         <nav className="employee-tabs" aria-label="Employee sections">
-          {[["employees","Employees"],["invitations","Invitations"],["pending",`Pending approvals (${pending.length})`],["activity","Activity log"]].map(([value,title]) =>
-            <button key={value} className={tab===value?"employee-tab-active":""} onClick={()=>setTab(value)} aria-current={tab===value?"page":undefined}>{title}</button>
+          {[["employees","Employees"],["invitations","Invitations"],["pending",`Pending approvals (${directoryError?"—":pending.length})`],["activity","Activity log"]].map(([value,title]) =>
+            <button key={value} className={tab===value?"employee-tab-active":""} onClick={()=>value==="pending"?review():setTab(value)} aria-current={tab===value?"page":undefined}>{title}</button>
           )}
         </nav>
-        {tab !== "activity" && <div className="employee-filters">
+        {["employees","invitations"].includes(tab) && <div className="employee-filters">
           <input aria-label="Search employees" type="search" placeholder="Search name, email or ID" value={query} onChange={e=>setQuery(e.target.value)}/>
           {tab==="employees" && <>
             <Select aria-label="Filter by role" value={roleFilter} onChange={e=>setRoleFilter(e.target.value)}><option value="all">All roles</option><option value="owner">Owner</option><option value="manager">Manager</option><option value="staff">Staff</option></Select>
@@ -203,7 +218,7 @@ export default function Employees({ initialTab = "employees", onChanged }) {
           {!filteredEmployees.length && <tr><td colSpan={5} className="employee-empty">No matching employees.</td></tr>}
         </tbody></table></div>}
 
-        {["invitations","pending"].includes(tab) && <div className="employee-scroll"><table className="employee-table"><thead><tr>
+        {tab==="invitations" && <div className="employee-scroll"><table className="employee-table"><thead><tr>
           <th>Name / email</th><th>ID / role</th><th>Status</th><th>{tab==="pending"?"Requested at":"Expires / requested"}</th><th>Actions</th></tr></thead><tbody>
           {filteredInvitations.map(i=>{
             const status=i.status==="pending" && Date.parse(i.expiresAt)<=Date.now()?"expired":i.status;
@@ -214,6 +229,7 @@ export default function Employees({ initialTab = "employees", onChanged }) {
           {!filteredInvitations.length && <tr><td colSpan={5} className="employee-empty">{tab==="pending"?"No employees awaiting approval.":"No matching invitations."}</td></tr>}
         </tbody></table></div>}
 
+        {tab==="pending" && <p className="employee-empty">Incoming requests are shown above. <button className="text-link" onClick={review}>Go to requests</button></p>}
         {tab==="activity" && <div className="employee-activity">
           <p className="muted">Most recent 100 employee changes from the cloud, as last downloaded. Each entry is recorded when the cloud action commits.</p>
           {activity.map(a=><article key={a.id} className="audit-row">

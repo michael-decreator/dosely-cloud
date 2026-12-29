@@ -46,6 +46,7 @@ async function invited(driver,email,code,secret){
 async function employee(d,a,action,body,verifiedOwnerId,inviteSecret){
  if(a.user.role!=="owner")fail(403,"Owner access required.");
  if(action!=="list"&&verifiedOwnerId!==a.user.id)fail(403,"Confirm your current owner password.");
+ if(action==="list")await d.prepare("SELECT dosely_data.reconcile_verified_public_requests(?::uuid)").get(a.user.id);
  const p={};let code,privateToken;
  if(action==="invite"||action==="direct-invite")p.reason="New employee invitation";
  else if(action==="approve")p.reason="Owner approved verified employee";

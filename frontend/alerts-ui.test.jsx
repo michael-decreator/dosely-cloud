@@ -89,3 +89,24 @@ test("marking an approval alert read updates the bell without removing the reque
  await u.click(await screen.findByRole("button",{name:"Mark unread"}));
  await screen.findByRole("button",{name:"Alerts, 1 unread alerts"});
 });
+
+test("owner can review approvals and see their bell count even when stock alerts fail",async()=>{
+ role="owner";const u=userEvent.setup();
+ stubFetch(vi.fn(async url=>{
+  if(url==="/api/auth/me")return json({user:{id:"u",fullName:"Test Owner",email:"owner@example.test",role,employeeId:"EMP1"},workspace:{id:"w",name:"Test Pharmacy"},expiresAt:Date.now()+3600000});
+  if(url==="/api/cloud-health")return json({status:"success"});
+  if(url.startsWith("/api/alerts?")){
+   const kind=new URLSearchParams(url.split("?")[1]).get("kind");
+   return json({counts:{stock:0,refunds:0,approvals:1},unreadCounts:{stock:0,refunds:0,approvals:1},errors:{expiry:"Cloud database update or permissions need attention (42P01)."},kind,page:1,pages:1,rows:kind==="approvals"?[{id:"i",name:"Recovered Employee",email:"recovered@example.test",role:"staff",requested_at:"2026-12-26T10:00:00Z"}]:[]});
+  }
+  return json({message:"Not found"},404);
+ }));
+ render(<App/>);
+ await u.click(await screen.findByRole("button",{name:"Alerts, 1 unread alerts"}));
+ await screen.findByText(/Some alert types are unavailable/);
+ await screen.findByText("Recovered Employee");
+ await u.click(screen.getByRole("button",{name:/Expiry alerts/}));
+ await waitFor(()=>expect(within(document.querySelector(".ds-alert-list")).getByRole("alert").textContent).toContain("42P01"));
+ await u.click(screen.getByRole("button",{name:/Employee approvals 1/}));
+ await screen.findByText("Recovered Employee");
+});

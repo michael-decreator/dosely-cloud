@@ -128,7 +128,9 @@ async function execute(driver,verifiedUserId,request){
   if(["40001","40P01","55P03","57014"].includes(e.code))return error(503,"Another operation is updating this pharmacy. Retry the same request.");
   // Don't leak SQL, authentication information or raw request bodies.
   if(driver.onError)driver.onError(e);
-  return error(500,"Operation could not be completed. Refresh and try again.");
+  const code=typeof e.code==="string"&&/^[A-Z0-9]{5}$/.test(e.code)?e.code:"INTERNAL";
+  if(["42P01","42883","42703"].includes(code))return error(503,"Cloud database update required ("+code+"). Check the Dosely deployment.");
+  return error(500,"Operation could not be completed ("+code+"). Refresh and check the cloud logs if it persists.");
  }
 }
 module.exports={execute,routes:routes.map(({method,pattern})=>({method,pattern:pattern.source}))};

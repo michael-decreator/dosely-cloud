@@ -54,3 +54,9 @@
 
 .employee-awaiting_approval { color:#855a1c; background:#fff2df; }
 .invite-code-panel input { font-size:22px; letter-spacing:.22em; max-width:230px; }
+
+.employee-approval-panel { padding:20px; display:grid; gap:14px; border-left:4px solid var(--green); scroll-margin-top:16px; }
+.employee-approval-panel .section-heading { flex-wrap:wrap; gap:12px; }
+.employee-approval-panel .employee-table { min-width:540px; }
+.employee-approval-panel h2 { margin:0 0 6px; }
+.employee-approval-panel p { margin:0; }
