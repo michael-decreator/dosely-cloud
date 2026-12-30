@@ -87,3 +87,6 @@
 .quick-correction select{width:100%;border:1px solid #cddbd6;border-radius:8px;padding:11px;background:#fff;font:inherit}
 .supplier-select small{font-size:12px;font-weight:400}
 @media(min-width:1200px){.phase12-content .catalogue-fields{grid-template-columns:repeat(3,minmax(0,1fr))}}
+
+/* Cloud status is driven by acknowledged API reads/writes, not local storage. */
+.catalogue-local{flex-wrap:wrap}.catalogue-local.cloud-ok .catalogue-dot{background:#12805d}.catalogue-local.cloud-warn .catalogue-dot{background:#b45309}.catalogue-local.cloud-loading .catalogue-dot{background:#82918b}.catalogue-last-sync{font-variant-numeric:tabular-nums}.catalogue-fields .field small{font-size:12px;line-height:1.4}

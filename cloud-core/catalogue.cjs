@@ -159,7 +159,7 @@ async function list(db,auth) {
     const preferences=(await db.prepare("SELECT default_markup_bps,version FROM catalogue_preferences WHERE workspace_id=?").get(w))||{default_markup_bps:null,version:0};
     const grouped=await batchGroups(db,w,today);
     return {
-        currency,preferences,today,
+        currency,preferences,today,storage:"cloud",
         categories:(await db.prepare("SELECT id,name,archived,deleted,version FROM catalogue_categories WHERE workspace_id=? AND (?=1 OR deleted=0) ORDER BY name").all(w,Number(owner))),
         products:(await db.prepare("SELECT id,name,category_id,deleted,version FROM catalogue_products WHERE workspace_id=? AND (?=1 OR deleted=0) ORDER BY name").all(w,Number(owner))),
         items:(await db.prepare(`SELECT i.id,i.product_id,i.variant,i.sku,i.cost_minor,i.markup_bps,i.price_minor,
@@ -221,8 +221,24 @@ async function recordMovement(db,auth,item,kind,delta,unitCost,reason,batch=null
     (await writeAudit(db,auth,"stock",id,"stock_"+auditKind,reason,{sku:item.sku,available:before.available},{sku:item.sku,item_id:item.id,available:(await stockBalance(db,w,item.id)).available,quantity_change:delta,unit_cost_minor:unitCost,batch_id:batch?.id??null,lot_number:batch?.lot_number??null,expiry_date:batch?.expiry_date??null,supplier_name:batch?.supplier_name??null}));
 }
 async function createItem(db,auth,body) {
-    const w=ctx(auth), reason=body.productId?"New variant":"New product", values=itemValues(body), expiryPolicy=policy(body.expiryPolicy), opening=integer(body.openingQuantity,0,100000000,"Opening quantity");
+    const w=ctx(auth), reason=body.productId?"New variant":"New product";
+    if(!body.productId&&(typeof body.categoryId!=="string"||!body.categoryId.trim())) bad("Select a category before adding a product.");
     return (await transaction(db,async ()=>{
+        // A configured pharmacy-wide markup determines automatic pricing for new
+        // items only. Compare the preview version/amount to prevent stale prices.
+        let pricedBody=body;
+        if(body.pricingMode==="auto"){
+            const pref=(await db.prepare("SELECT default_markup_bps,version FROM catalogue_preferences WHERE workspace_id=?").get(w));
+            if(body.markupPreferenceVersion!==undefined&&body.markupPreferenceVersion!==(pref?.version??0))
+                conflict("The default profit markup has changed. Reload inventory and review the selling price.");
+            if(pref?.default_markup_bps!=null){
+                const defaultMarkup=pref.default_markup_bps;
+                if(body.markup!=null&&body.markup!==""&&decimal(body.markup,100000,"Markup")!==defaultMarkup)
+                    conflict("Automatic pricing uses the pharmacy's fixed profit markup. Reload inventory or use manual selling price.");
+                pricedBody={...body,markup:(defaultMarkup/100).toFixed(2)};
+            }
+        }
+        const values=itemValues(pricedBody), expiryPolicy=policy(body.expiryPolicy), opening=integer(body.openingQuantity,0,100000000,"Opening quantity");
         let p;
         if(body.productId) {
             p=(await get(db,"catalogue_products",w,body.productId));
@@ -231,7 +247,8 @@ async function createItem(db,auth,body) {
             (await activeCategory(db,w,p.category_id));
             if(!values.variant) bad("Give the new variant a name.");
         } else {
-            const cat=(await activeCategory(db,w,body.categoryId));
+            const cat=(await db.prepare("SELECT * FROM catalogue_categories WHERE workspace_id=? AND id=? AND archived=0 AND deleted=0").get(w,body.categoryId));
+            if(!cat) bad("Select an active category before adding a product.");
             const id=randomUUID(),name=clean(body.productName,2,120,"Product name");
             (await db.prepare("INSERT INTO catalogue_products(id,workspace_id,category_id,name) VALUES(?,?,?,?)").run(id,w,body.categoryId,name));
             p=(await get(db,"catalogue_products",w,id));

@@ -38,7 +38,7 @@ function createHandler({driver,auth,origin,mailConfig=mail.config(),send=mail.se
    const query=Object.fromEntries(url.searchParams);
    // Public, read-only release probe: no account data, database URL or secret.
    if(path==="/api/release"&&req.method==="GET"){
-    const release="email-responsive-015";
+    const release="inventory-pricing-cloud";
     try{
      const schema=await services.txWork(driver,d=>d.prepare(`SELECT
       to_regclass('dosely_data.alert_reads') IS NOT NULL AS alert_reads,

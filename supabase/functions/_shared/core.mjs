@@ -302,6 +302,7 @@ var require_catalogue = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 			currency,
 			preferences,
 			today,
+			storage: "cloud",
 			categories: await db.prepare("SELECT id,name,archived,deleted,version FROM catalogue_categories WHERE workspace_id=? AND (?=1 OR deleted=0) ORDER BY name").all(w, Number(owner)),
 			products: await db.prepare("SELECT id,name,category_id,deleted,version FROM catalogue_products WHERE workspace_id=? AND (?=1 OR deleted=0) ORDER BY name").all(w, Number(owner)),
 			items: (await db.prepare(`SELECT i.id,i.product_id,i.variant,i.sku,i.cost_minor,i.markup_bps,i.price_minor,
@@ -383,8 +384,23 @@ var require_catalogue = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 		});
 	}
 	async function createItem(db, auth, body) {
-		const w = ctx(auth), reason = body.productId ? "New variant" : "New product", values = itemValues(body), expiryPolicy = policy(body.expiryPolicy), opening = integer(body.openingQuantity, 0, 1e8, "Opening quantity");
+		const w = ctx(auth), reason = body.productId ? "New variant" : "New product";
+		if (!body.productId && (typeof body.categoryId !== "string" || !body.categoryId.trim())) bad("Select a category before adding a product.");
 		return await transaction(db, async () => {
+			let pricedBody = body;
+			if (body.pricingMode === "auto") {
+				const pref = await db.prepare("SELECT default_markup_bps,version FROM catalogue_preferences WHERE workspace_id=?").get(w);
+				if (body.markupPreferenceVersion !== void 0 && body.markupPreferenceVersion !== (pref?.version ?? 0)) conflict("The default profit markup has changed. Reload inventory and review the selling price.");
+				if (pref?.default_markup_bps != null) {
+					const defaultMarkup = pref.default_markup_bps;
+					if (body.markup != null && body.markup !== "" && decimal(body.markup, 1e5, "Markup") !== defaultMarkup) conflict("Automatic pricing uses the pharmacy's fixed profit markup. Reload inventory or use manual selling price.");
+					pricedBody = {
+						...body,
+						markup: (defaultMarkup / 100).toFixed(2)
+					};
+				}
+			}
+			const values = itemValues(pricedBody), expiryPolicy = policy(body.expiryPolicy), opening = integer(body.openingQuantity, 0, 1e8, "Opening quantity");
 			let p;
 			if (body.productId) {
 				p = await get(db, "catalogue_products", w, body.productId);
@@ -393,7 +409,8 @@ var require_catalogue = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 				await activeCategory(db, w, p.category_id);
 				if (!values.variant) bad("Give the new variant a name.");
 			} else {
-				const cat = await activeCategory(db, w, body.categoryId);
+				const cat = await db.prepare("SELECT * FROM catalogue_categories WHERE workspace_id=? AND id=? AND archived=0 AND deleted=0").get(w, body.categoryId);
+				if (!cat) bad("Select an active category before adding a product.");
 				const id = randomUUID(), name = clean(body.productName, 2, 120, "Product name");
 				await db.prepare("INSERT INTO catalogue_products(id,workspace_id,category_id,name) VALUES(?,?,?,?)").run(id, w, body.categoryId, name);
 				p = await get(db, "catalogue_products", w, id);
@@ -2996,7 +3013,7 @@ var require_http = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 				const body = req.method === "GET" ? {} : await parseBody(req);
 				const query = Object.fromEntries(url.searchParams);
 				if (path === "/api/release" && req.method === "GET") {
-					const release = "email-responsive-015";
+					const release = "inventory-pricing-cloud";
 					try {
 						const schema = await services.txWork(driver, (d) => d.prepare(`SELECT
       to_regclass('dosely_data.alert_reads') IS NOT NULL AS alert_reads,

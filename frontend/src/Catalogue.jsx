@@ -17,24 +17,44 @@ const outOfStock=i=>active(i)&&i.available===0;
 const noSellable=i=>active(i)&&i.available!==null&&i.sellable===0;
 const low=i=>active(i)&&i.available!==null&&(i.sellable??0)<=i.low_stock_threshold;
 const nameOf=i=>i.product_name+(i.variant?" · "+i.variant:"");
+const CATEGORY_ERROR="Select a category before adding a product.";
 const initial=(markup)=>({productName:"",categoryId:"",variant:"",cost:"",markup:decimal(markup),pricingMode:"auto",manualPrice:"",openingQuantity:"",expiryPolicy:"dated",expiryDate:"",shelfLocation:"",lowStockThreshold:"10",archived:"0",reason:""});
 const titles={new:"Add product",variant:"Add variant",edit:"Edit item",category:"Add category",editCategory:"Edit category",stock:"Update stock",remove:"Confirm change",preferences:"Save pricing default"};
 
-export default function Catalogue({role,canStock=true,liveRevision=0,mode="local",initialItemId=null}) {
+export default function Catalogue({role,canStock=true,liveRevision=0,hostUnavailable=false,initialItemId=null}) {
   const owner=role==="owner";
   const [data,setData]=useState(EMPTY),[tab,setTab]=useState("items"),[search,setSearch]=useState("");
   const [categoryFilter,setCategoryFilter]=useState(""),[show,setShow]=useState("active"),[page,setPage]=useState(1),[selectedId,setSelectedId]=useState(initialItemId),[detailTab,setDetailTab]=useState("summary"),[history,setHistory]=useState(null),[historyError,setHistoryError]=useState(""),[historyVersion,setHistoryVersion]=useState(0);
   const [loading,setLoading]=useState(true),[busy,setBusy]=useState(false),[error,setError]=useState(""),[notice,setNotice]=useState("");
+  const [cloudState,setCloudState]=useState("loading"),[lastSynced,setLastSynced]=useState(null);
   const [form,setForm]=useState(null),[fields,setFields]=useState({}),[events,setEvents]=useState([]),[auditLoading,setAuditLoading]=useState(false);
   const [suppliers,setSuppliers]=useState([]),[supplierError,setSupplierError]=useState(""),[supplierLoading,setSupplierLoading]=useState(false),[supplierRev,setSupplierRev]=useState(0),[correction,setCorrection]=useState(false);
   const activeCategories=data.categories.filter(c=>!c.archived&&!c.deleted);
+  const fixedMarkup=Boolean(form&&["new","variant"].includes(form.kind)&&data.preferences.default_markup_bps!=null);
+  const acceptCloud=next=>{
+    // The cloud API returns the server's catalogue snapshot after the read or
+    // committed mutation. Never use browser storage as an inventory fallback.
+    if(!Array.isArray(next?.categories)||!Array.isArray(next?.products)||!Array.isArray(next?.items)||!next?.preferences)
+      throw new Error("The cloud catalogue response was incomplete. Reload inventory.");
+    setData(next);setCloudState("online");setLastSynced(new Date());
+  };
+  const isConnectionFailure=e=>!e.status||e.status>=500;
+  const cloudUnavailable=hostUnavailable||cloudState==="unavailable";
   async function reload(signal){
     setLoading(true);setError("");
-    try{const next=await api("/api/catalogue",{signal});if(!signal?.aborted)setData(next);}
-    catch(e){if(!signal?.aborted)setError(e.message);}finally{if(!signal?.aborted)setLoading(false);}
+    try{const next=await api("/api/catalogue",{signal});if(!signal?.aborted)acceptCloud(next);}
+    catch(e){if(!signal?.aborted){setError(e.message);setCloudState("unavailable");}}finally{if(!signal?.aborted)setLoading(false);}
   }
   const revisionRef=useRef(null);
-  useEffect(()=>{if(form||busy||revisionRef.current===liveRevision)return;revisionRef.current=liveRevision;reload();},[liveRevision,!!form,busy]);
+  // Retry the authoritative read on reconnect, even when the revision did not
+  // change while disconnected. Defer background reads during editing.
+  useEffect(()=>{
+    if(form||busy)return;
+    const snapshot=liveRevision+":"+hostUnavailable;
+    if(revisionRef.current===snapshot)return;
+    if(hostUnavailable&&revisionRef.current!==null){revisionRef.current=null;return;}
+    revisionRef.current=snapshot;reload();
+  },[liveRevision,hostUnavailable,!!form,busy]);
   async function loadAudit(){setAuditLoading(true);setError("");try{setEvents((await api("/api/catalogue/audit")).events);}catch(e){setError(e.message);}finally{setAuditLoading(false);}}
   function selectTab(next){setTab(next);setSelectedId(null);setForm(null);setError("");setNotice("");if(next==="audit")loadAudit();}
   function open(kind,item=null,extra={}){
@@ -46,7 +66,7 @@ export default function Catalogue({role,canStock=true,liveRevision=0,mode="local
     else if(kind==="stock")setFields({stockKind:extra.stockKind,supplierId:"",quantity:extra.stockKind==="adjustment"||extra.stockKind==="metadata"?String(extra.batch.quantity):"",unitCost:decimal(item.cost_minor),expiryPolicy:item.expiry_policy==="unclassified"?"dated":item.expiry_policy,expiryDate:extra.stockKind==="metadata"?extra.batch.expiry_date||"":"",shelfLocation:extra.stockKind==="metadata"?extra.batch.shelf_location||"":"",reason:extra.stockKind==="receipt"?"Restock":extra.stockKind==="opening"?"Opening count":""});
     else if(kind==="edit")setFields({...initial(data.preferences.default_markup_bps),productName:item.product_name,categoryId:item.category_id,variant:item.variant,cost:decimal(item.cost_minor),markup:item.pricing_mode==="auto"?decimal(item.markup_bps):decimal(data.preferences.default_markup_bps??item.markup_bps),pricingMode:item.pricing_mode,manualPrice:decimal(item.manual_price_minor??item.price_minor),lowStockThreshold:String(item.low_stock_threshold),archived:String(item.archived)});
     else if(kind==="variant")setFields({...initial(data.preferences.default_markup_bps),productName:item.name,categoryId:item.category_id,reason:"New variant"});
-    else setFields({...initial(data.preferences.default_markup_bps),categoryId:activeCategories[0]?.id||"",reason:"New product"});
+    else setFields({...initial(data.preferences.default_markup_bps),reason:"New product"});
     
   }
   function field(key){return {value:fields[key]??"",onChange:e=>setFields(v=>({...v,[key]:e.target.value}))};}
@@ -64,11 +84,15 @@ export default function Catalogue({role,canStock=true,liveRevision=0,mode="local
   const heading=form?.kind==="stock"?{opening:"Set opening stock",receipt:"Restock",adjustment:"Correct stock count",reconcile:"Verify existing stock",metadata:"Correct stock details"}[fields.stockKind]:form?.kind==="remove"?(form.deleted?"Delete ":"Restore ")+form.type:form?titles[form.kind]:"";
   async function save(e){
     e.preventDefault();if(busy||!form)return;setError("");setNotice("");
+    if(cloudUnavailable){setError("Cloud connection unavailable. Reload inventory before saving.");return;}
     const reason=(fields.reason||"").trim();
+    if(itemForm&&form.kind!=="variant"&&!data.categories.some(c=>c.id===fields.categoryId&&!c.deleted&&(!c.archived||form.kind==="edit"&&form.item.category_id===c.id))){
+      setError(form.kind==="new"?CATEGORY_ERROR:"Select a valid category.");return;
+    }
     if(!creating&&reason.length<3){setError("Enter a reason of at least 3 characters.");return;}
     setBusy(true);
     try{
-      let path,method="POST",body=creating?{}:{reason},nextTab=tab,success=mode==="cloud"?"Saved to your cloud database.":mode.startsWith("saas")?"Saved to your pharmacy database.":mode==="shared"?"Saved to shared database.":"Saved to this device.";
+      let path,method="POST",body=creating?{}:{reason},nextTab=tab,success="Saved to your cloud database.";
       if(categoryForm){
         path="/api/catalogue/categories";Object.assign(body,{name:fields.name});nextTab="categories";
         if(form.kind==="editCategory"){path+="/"+form.item.id;method="PUT";Object.assign(body,{archived:Number(fields.archived),version:form.item.version});}
@@ -84,6 +108,7 @@ export default function Catalogue({role,canStock=true,liveRevision=0,mode="local
         if(!priceValid){setError("Enter a valid cost and pricing amount (up to two decimal places).");return;}
         if(!/^\d+$/.test(fields.lowStockThreshold)||((form.kind!=="edit")&&!/^\d+$/.test(fields.openingQuantity))){setError("Enter whole numbers for stock quantities and thresholds.");return;}
         path="/api/catalogue/items";Object.assign(body,{productName:fields.productName,categoryId:fields.categoryId,variant:fields.variant,cost:fields.cost,markup:fields.markup,pricingMode:fields.pricingMode,manualPrice:fields.manualPrice,lowStockThreshold:Number(fields.lowStockThreshold),openingQuantity:Number(fields.openingQuantity),expiryPolicy:fields.expiryPolicy,expiryDate:fields.expiryDate,shelfLocation:fields.shelfLocation});
+        if(form.kind!=="edit"&&fields.pricingMode==="auto")Object.assign(body,{markupPreferenceVersion:data.preferences.version});
         if(form.kind==="variant")Object.assign(body,{productId:form.item.id,productVersion:form.item.version});
         if(form.kind==="edit"){path+="/"+form.item.id;method="PUT";Object.assign(body,{archived:Number(fields.archived),version:form.item.version,productVersion:form.item.product_version});}
         nextTab="items";
@@ -93,8 +118,8 @@ export default function Catalogue({role,canStock=true,liveRevision=0,mode="local
         const added=next.items.find(i=>!data.items.some(old=>old.id===i.id));
         if(added){setSelectedId(added.id);setDetailTab("summary");}
       }
-      setData(next);setHistoryVersion(v=>v+1);setForm(null);setFields({});setNotice(success);setTab(nextTab);
-    }catch(err){setError(err.message);}finally{setBusy(false);}
+      acceptCloud(next);setHistoryVersion(v=>v+1);setForm(null);setFields({});setNotice(success);setTab(nextTab);
+    }catch(err){if(isConnectionFailure(err)){setCloudState("unavailable");setError("Could not confirm the save. Close this form, reload inventory, and check whether the record was saved before retrying. "+err.message);}else setError(err.message);}finally{setBusy(false);}
   }
   const expiring=i=>(i.batches||[]).some(b=>b.quantity>0&&b.status==="expiring");
   const filtered=data.items.filter(i=>{
@@ -148,7 +173,7 @@ export default function Catalogue({role,canStock=true,liveRevision=0,mode="local
       {error&&<div className="notice notice-error" role="alert">{error}</div>}
       <form onSubmit={save}><fieldset disabled={busy} className="inventory-fieldset">
       {categoryForm?<div className="catalogue-fields"><label className="field"><span>Category name</span><input {...field("name")} required minLength={2} maxLength={80}/></label>{form.kind==="editCategory"&&<label className="field"><span>Category status</span><Select {...field("archived")}><option value="0">Active</option><option value="1">Archived</option></Select></label>}</div>:
-        form.kind==="preferences"?<><label className="field"><span>Default profit markup on cost (%)</span><input {...field("defaultMarkup")} inputMode="decimal" required placeholder="e.g. 60"/></label><p className="muted">Used as the starting markup for new products and variants. Changing it will not reprice existing items.</p></>:
+        form.kind==="preferences"?<><label className="field"><span>Default profit markup on cost (%)</span><input {...field("defaultMarkup")} inputMode="decimal" required placeholder="e.g. 60"/></label><p className="muted">Applies automatically to new products and variants with automatic pricing. Set it once for the whole pharmacy. Existing prices are not changed.</p></>:
         form.kind==="remove"?<div className="notice notice-error">{form.deleted?"Remove ":"Restore "}<strong>{form.item.name||nameOf(form.item)}</strong>. {form.deleted?"Deletion hides the record and preserves history. Items with unknown or nonzero stock cannot be deleted.":"The record and its retained data will reappear in the catalogue."}</div>:
         stockForm?<div className="catalogue-fields">
           {fields.stockKind!=="metadata"&&<label className="field"><span>{fields.stockKind==="receipt"?"Quantity received":fields.stockKind==="opening"?"Opening stock quantity":fields.stockKind==="reconcile"?"Quantity verified from existing stock":"New quantity (actual count)"}</span><input type="number" min={["receipt","reconcile"].includes(fields.stockKind)?1:0} max={fields.stockKind==="reconcile"?form.batch.quantity:100000000} step={1} {...field("quantity")} required/></label>}
@@ -160,21 +185,22 @@ export default function Catalogue({role,canStock=true,liveRevision=0,mode="local
         </div>:
         itemForm?<><div className="catalogue-fields">
           <label className="field"><span>Product name</span><input {...field("productName")} required minLength={2} maxLength={120} readOnly={form.kind==="variant"}/></label>
-          <SearchPicker label="Category" required disabled={form.kind==="variant"} value={fields.categoryId} onChange={id=>setFields(v=>({...v,categoryId:id}))} options={data.categories.filter(c=>!c.deleted&&(!c.archived||c.id===fields.categoryId)).map(c=>({value:c.id,label:c.name+(c.archived?" (archived)":"")}))} placeholder="Search categories"/>
+          <SearchPicker label="Category" required disabled={form.kind==="variant"} value={fields.categoryId} validationMessage={form.kind==="new"?CATEGORY_ERROR:"Select a valid category."} invalid={error===CATEGORY_ERROR} onInvalid={()=>setError(form.kind==="new"?CATEGORY_ERROR:"Select a valid category.")} onChange={id=>{setFields(v=>({...v,categoryId:id}));if(id&&[CATEGORY_ERROR,"Select a valid category."].includes(error))setError("");}} options={data.categories.filter(c=>!c.deleted&&(!c.archived||c.id===fields.categoryId)).map(c=>({value:c.id,label:c.name+(c.archived?" (archived)":"")}))} placeholder="Select a category"/>
+          {form.kind==="new"&&!activeCategories.length&&<p className="muted">No active categories yet. Close this form and add a category first.</p>}
           <label className="field"><span>Variant {form.kind==="variant"?"":"(optional)"}</span><input {...field("variant")} required={form.kind==="variant"} maxLength={80} placeholder="e.g. 300 mL / lavender"/></label>
           <label className="field"><span>SKU / item code</span><input value={form.kind==="edit"?form.item.sku:"Generated automatically after saving"} readOnly/></label>
           {form.kind==="edit"?<div className="catalogue-price"><span>Available stock</span><strong>{form.item.available??"Not counted"}</strong><small>Use Restock or Stock history to change quantity</small></div>:<label className="field"><span>Quantity purchased / in stock</span><input type="number" {...field("openingQuantity")} min={0} max={100000000} step={1} required placeholder="e.g. 50"/></label>}
           {form.kind!=="edit"&&expiryInputs()}
           <label className="field"><span>Cost price ({data.currency})</span><input {...field("cost")} required inputMode="decimal" placeholder="0.00"/></label>
           <label className="field"><span>Pricing method</span><Select value={fields.pricingMode} onChange={changeMode}><option value="auto">Automatic (round up)</option><option value="manual">Manual selling price</option></Select></label>
-          {fields.pricingMode==="auto"?<label className="field"><span>Profit markup on cost (%)</span><input {...field("markup")} inputMode="decimal" required placeholder={data.preferences.default_markup_bps==null?"Enter markup":"Default markup"}/></label>:<label className="field"><span>Manual selling price ({data.currency})</span><input {...field("manualPrice")} inputMode="decimal" required placeholder="0.00"/></label>}
+          {fields.pricingMode==="auto"?<label className="field"><span>Profit markup on cost (%)</span><input {...field("markup")} aria-label="Profit markup on cost (%)" inputMode="decimal" required readOnly={fixedMarkup} placeholder="Enter markup"/>{fixedMarkup?<small className="muted">Fixed pharmacy markup · applied automatically to every new item.</small>:form.kind!=="edit"&&<small className="muted">No fixed markup set. {owner?"Set it in Inventory → Pricing to reuse it for new products.":"Ask the owner to set a default in Inventory → Pricing."}</small>}</label>:<label className="field"><span>Manual selling price ({data.currency})</span><input {...field("manualPrice")} inputMode="decimal" required placeholder="0.00"/></label>}
           <div className="catalogue-price"><span>Selling price</span><strong>{money(preview,data.currency)}</strong><small>{fields.pricingMode==="auto"?"Rounded up to next whole currency unit":"Exact manual amount"}</small>{preview!==null&&hundredths(fields.cost)>preview&&<small className="catalogue-danger">Warning: price is below cost.</small>}</div>
           <label className="field"><span>Low-stock threshold (units)</span><input type="number" {...field("lowStockThreshold")} min={0} max={1000000} step={1} required/></label>
           {form.kind==="edit"&&<label className="field"><span>Item status</span><Select {...field("archived")}><option value="0">Active</option><option value="1">Archived</option></Select></label>}
         </div>{form.kind==="edit"&&<p className="muted catalogue-shared">Product name and category apply to all variants; pricing and threshold apply only to this item.</p>}</>:null}
         {!creating&&<label className="field catalogue-reason"><span>Reason for change</span><textarea {...field("reason")} required minLength={3} maxLength={500} rows={2} placeholder="Explain the reason for this change."/></label>}
         {(["new","variant"].includes(form.kind)||stockForm)&&<p className="muted">Your signed-in name and the current date and time are recorded automatically.</p>}
-        <button className={"primary-button catalogue-save "+(form.kind==="remove"&&form.deleted?"catalogue-delete-confirm":"")} type="submit" disabled={busy}>{busy?"Saving…":heading}</button>
+        <button className={"primary-button catalogue-save "+(form.kind==="remove"&&form.deleted?"catalogue-delete-confirm":"")} type="submit" disabled={busy||cloudUnavailable}>{busy?"Saving…":heading}</button>
       </fieldset></form>
     </section>;
   return <section className="catalogue-page">
@@ -184,9 +210,14 @@ export default function Catalogue({role,canStock=true,liveRevision=0,mode="local
         <p className="muted">{selected?selected.sku+" · "+selected.category_name:"Manage products, prices and stock."}</p>
       </div>
       {!form&&(selected?<div className="catalogue-actions">{!deleted(selected)&&<button className="primary-button" disabled={busy||loading||!active(selected)} onClick={()=>open("stock",selected,{stockKind:selected.available===null?"opening":"receipt"})}>{selected.available===null?"Set initial stock":"Restock"}</button>}{owner&&active(selected)&&selected.available!==null&&<button className="secondary-button" onClick={()=>{const batches=selected.batches||[];if(batches.length===1)open("stock",selected,{stockKind:"adjustment",batch:batches[0]});else setCorrection(v=>!v);}}>Correct quantity</button>}{!deleted(selected)&&<button className="secondary-button" onClick={()=>open("edit",selected)}>Edit details</button>}{parent&&!parent.deleted&&!selected.category_deleted&&!selected.category_archived&&<button className="secondary-button" onClick={()=>open("variant",parent)}>Add variant</button>}</div>:
-      <div className="catalogue-actions"><button className="secondary-button" disabled={busy||loading} onClick={()=>{selectTab("categories");open("category");}}>Add category</button><button className="primary-button" disabled={busy||loading||!activeCategories.length} onClick={()=>{selectTab("items");open("new");}}>Add product</button></div>)}
+      <div className="catalogue-actions">{owner&&<button className="secondary-button" disabled={busy||loading||cloudUnavailable} onClick={()=>{selectTab("preferences");open("preferences");}}>{data.preferences.default_markup_bps==null?"Set default markup":"Default markup: "+decimal(data.preferences.default_markup_bps)+"%"}</button>}<button className="secondary-button" disabled={busy||loading||cloudUnavailable} onClick={()=>{selectTab("categories");open("category");}}>Add category</button><button className="primary-button" disabled={busy||loading||cloudUnavailable} onClick={()=>{selectTab("items");open("new");}}>Add product</button></div>)}
     </div>
-    <div className="catalogue-local"><span className="catalogue-dot"/> Saved on this device · Cloud inventory sync not enabled yet</div>
+    <div className={"catalogue-local "+(cloudUnavailable?"cloud-warn":loading||cloudState!=="online"?"cloud-loading":"cloud-ok")} role="status">
+      <span className="catalogue-dot" aria-hidden="true"/>
+      {cloudUnavailable?(lastSynced?"Cloud inventory unavailable · Showing last confirmed inventory":"Cloud inventory unavailable · Reconnect and reload")
+      :busy?"Saving to cloud…":loading||cloudState!=="online"?"Checking cloud inventory…":"Cloud inventory connected · Saved in shared cloud database"}
+      {lastSynced&&<span className="catalogue-last-sync"> · Last confirmed {lastSynced.toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})}</span>}
+    </div>
     {notice&&<div className="notice notice-success" role="status">{notice}</div>}
     {error&&!form&&<div className="notice notice-error" role="alert">{error}</div>}
     {form?editor:selected?<>
@@ -248,10 +279,10 @@ export default function Catalogue({role,canStock=true,liveRevision=0,mode="local
       </>:tab==="categories"?<div className="catalogue-scroll"><table className="catalogue-table"><thead><tr><th>Category</th><th>Product groups</th><th>Status</th><th>Actions</th></tr></thead><tbody>
         {data.categories.map(c=><tr key={c.id}><td><strong>{c.name}</strong></td><td>{data.products.filter(p=>p.category_id===c.id&&!p.deleted).length}</td><td><span className={"catalogue-badge "+(c.deleted||c.archived?"archived":"active")}>{c.deleted?"Deleted":c.archived?"Archived":"Active"}</span></td><td><div className="catalogue-row-actions">{!c.deleted&&<button className="text-link" disabled={busy} onClick={()=>open("editCategory",c)}>Edit</button>}{owner&&renderDelete("category",c,c.deleted)}</div></td></tr>)}
         {!data.categories.length&&<tr><td colSpan={4} className="catalogue-empty">No categories yet.</td></tr>}
-      </tbody></table></div>:tab==="preferences"?<div className="catalogue-settings"><h2>Default profit markup</h2><p className="muted">The starting percentage prefilled when a new item uses automatic pricing.</p><strong className="catalogue-setting-value">{data.preferences.default_markup_bps==null?"Not set":decimal(data.preferences.default_markup_bps)+"%"}</strong><button className="secondary-button" disabled={busy} onClick={()=>open("preferences")}>Set default markup</button></div>:
+      </tbody></table></div>:tab==="preferences"?<div className="catalogue-settings"><h2>Default profit markup</h2><p className="muted">Set the fixed percentage once for all new products and variants using automatic pricing. The percentage is shared across devices. Existing selling prices are unchanged.</p><strong className="catalogue-setting-value">{data.preferences.default_markup_bps==null?"Not set":decimal(data.preferences.default_markup_bps)+"%"}</strong><button className="secondary-button" disabled={busy} onClick={()=>open("preferences")}>{data.preferences.default_markup_bps==null?"Set default markup":"Change default markup"}</button></div>:
       <div className="catalogue-activity">{auditLoading?<p>Loading activity…</p>:events.length?events.map(e=><article key={e.id} className="catalogue-event">
         <div className="catalogue-event-head"><strong>{e.action.replaceAll("_"," ")}</strong><time>{localDate(e.created_at)}</time></div><p>{e.after?.product_name||e.after?.name||e.after?.sku||e.before?.name||e.entity_type}</p><p><strong>Performed by:</strong> {e.actor_name} ({e.actor_employee_id}, {e.actor_role})</p><p><strong>Reason:</strong> {e.reason}</p><details><summary>View previous and new values</summary><div className="catalogue-changes">{[["Before",e.before],["After",e.after]].map(([title,v])=><div key={title}><strong>{title}</strong>{v?Object.entries(v).filter(([k])=>!["workspace_id","id","product_id","item_id","created_at","updated_at","category_id","version","lot_number","batch_id","destination_batch_id"].includes(k)).map(([k,val])=><p key={k}>{k.replaceAll("_"," ")}: {val===null?"—":k.endsWith("_minor")?money(val,data.currency):k.endsWith("_bps")?decimal(val)+"%":String(val)}</p>):<p>—</p>}</div>)}</div></details>
-      </article>):<p className="catalogue-empty">No catalogue activity yet.</p>}<p className="muted">Latest 200 local catalogue events. Employee activity remains in the main Activity log.</p></div>}
+      </article>):<p className="catalogue-empty">No catalogue activity yet.</p>}<p className="muted">Latest 200 cloud catalogue events. Employee activity remains in the main Activity log.</p></div>}
     </section>
     </>}
   </section>;

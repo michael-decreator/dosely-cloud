@@ -3,6 +3,7 @@ import {beforeEach,afterEach,test,expect,vi} from "vitest";
 import {render,screen,cleanup,within,fireEvent} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import App from "./src/App.jsx";
+import Catalogue from "./src/Catalogue.jsx";
 const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{"Content-Type":"application/json"}});
 const cat={id:"cat1",name:"Pharmacy",archived:0,deleted:0,version:1};
 const product={id:"p1",name:"Paracetamol",category_id:"cat1",deleted:0,version:1};
@@ -11,16 +12,19 @@ const item={id:"i1",product_id:"p1",product_name:product.name,product_version:1,
 const created={id:"add1",action:"item_created",actor_name:"Test Owner",actor_employee_id:"EMP001",created_at:"2026-12-25T00:00:00Z",reason:"New product"};
 const opening={id:"s1",action:"stock_opening",actor_name:"Test Owner",actor_employee_id:"EMP001",created_at:"2026-12-25T00:00:00Z",after:{quantity_change:10,expiry_date:old.expiry_date,lot_number:old.lot_number},reason:"Initial stock"};
 const receipt={id:"s2",action:"stock_receipt",actor_name:"Test Manager",actor_employee_id:"EMP002",created_at:"2026-12-26T00:00:00Z",after:{quantity_change:30,expiry_date:"2091-01-01",lot_number:"B-NEW"},reason:"Restock"};
-let role,data,calls,history;
+let role,data,calls,history,catalogueUnavailable,revision;
 beforeEach(()=>{
  role="owner";data={currency:"GHS",preferences:{default_markup_bps:6600,version:1},categories:[cat],products:[product],items:[item]};
- history={created,lastRestock:null,events:[opening,created]};calls=[];
+ history={created,lastRestock:null,events:[opening,created]};calls=[];catalogueUnavailable=false;revision=1;
  stubFetch(vi.fn(async(url,options)=>{
- const body=options?.body?JSON.parse(options.body):{};calls.push({url,body});
+ const body=options?.body?JSON.parse(options.body):{};calls.push({url,body,method:options?.method||"GET"});
  if(url==="/api/auth/me")return json({user:{id:"u1",fullName:"Test Owner",email:"owner@example.test",role,employeeId:"EMP001"},workspace:{id:"w1",name:"Test shop"},expiresAt:Date.now()+3600000});
  if(url==="/api/cloud-health")return json({status:"unavailable"},503);
  if(url==="/api/procurement/supplier-options")return json({suppliers:[{id:"sp1",name:"Wholesale pharmacy"}]});
- if(url==="/api/catalogue")return json(data);
+ if(url==="/api/catalogue")return catalogueUnavailable?json({message:"Cloud connection unavailable."},503):json({...data,storage:"cloud"});
+ if(url==="/api/catalogue/preferences"&&options?.method==="PUT"){
+  data={...data,preferences:{default_markup_bps:Math.round(Number(body.defaultMarkup)*100),version:data.preferences.version+1}};revision++;return json(data);
+ }
  if(url==="/api/catalogue/categories"&&body.name){data={...data,categories:[...data.categories,{...cat,id:"cat2",name:body.name}]};return json(data,201);}
  if(url.endsWith("/history"))return json(history);
  if(url==="/api/catalogue/pick-items")return json({items:[{...item,available:47,sellable:40,expired:5,unverified:2}]});
@@ -41,7 +45,7 @@ beforeEach(()=>{
  }));
 });
 afterEach(()=>{cleanup();vi.unstubAllGlobals();});
-async function open(u){render(<App/>);await screen.findByRole("heading",{name:"Welcome, Test."});await u.click(screen.getByRole("button",{name:"Inventory",exact:true}));await screen.findByRole("heading",{name:"Inventory"});await screen.findByRole("button",{name:"Add product",exact:true});}
+async function open(u){render(<App/>);await screen.findByRole("heading",{name:"Welcome, Test."});await u.click(screen.getByRole("button",{name:"Inventory",exact:true}));await screen.findByRole("heading",{name:"Inventory"});await screen.findByRole("button",{name:"Add product",exact:true});await screen.findByText(/Cloud inventory connected/);}
 const editor=()=>within(document.getElementById("catalogue-editor"));
 async function detail(u){await u.click(await screen.findByRole("button",{name:"Paracetamol",exact:true}));await screen.findByRole("heading",{name:"Product information"});}
 test("first product: prominent quantity and expiry, owner markup, whole-cedi pricing",async()=>{
@@ -55,12 +59,23 @@ test("first product: prominent quantity and expiry, owner markup, whole-cedi pri
  fireEvent.change(editor().getByLabelText("Expiry date"),{target:{value:"2090-06-30"}});
  await u.type(editor().getByLabelText("Cost price (GHS)"),"30");
  expect(editor().getByLabelText("Profit markup on cost (%)").value).toBe("66.00");
+ expect(editor().getByLabelText("Profit markup on cost (%)").readOnly).toBe(true);
+ expect(editor().getByRole("combobox",{name:"Category"}).value).toBe("");
  expect(editor().getByLabelText("SKU / item code").readOnly).toBe(true);
  expect(editor().getByText(/50\.00/)).toBeTruthy();
  await u.click(editor().getByRole("button",{name:"Add product"}));
+ // A missing or merely typed category must never send an item write.
+ expect(calls.some(c=>c.url==="/api/catalogue/items")).toBe(false);
+ expect((await editor().findByRole("alert")).textContent).toContain("Select a category before adding a product.");
+ await u.type(editor().getByRole("combobox",{name:"Category"}),"Pharmacy");
+ await u.click(editor().getByRole("button",{name:"Add product"}));
+ expect(calls.some(c=>c.url==="/api/catalogue/items")).toBe(false);
+ await u.click(editor().getByRole("combobox",{name:"Category"}));
+ await u.click(await editor().findByRole("option",{name:"Pharmacy"}));
+ await u.click(editor().getByRole("button",{name:"Add product"}));
  await screen.findByRole("heading",{name:"Product information"});await screen.findByText("Test Owner · EMP001");
  const body=calls.find(c=>c.url==="/api/catalogue/items").body;
- expect(body.reason).toBeUndefined();expect(body.openingQuantity).toBe(10);expect(body.expiryDate).toBe("2090-06-30");expect(body.lotNumber).toBeUndefined();expect(body.sku).toBeUndefined();
+ expect(body.categoryId).toBe(cat.id);expect(body.markupPreferenceVersion).toBe(1);expect(body.reason).toBeUndefined();expect(body.openingQuantity).toBe(10);expect(body.expiryDate).toBe("2090-06-30");expect(body.lotNumber).toBeUndefined();expect(body.sku).toBeUndefined();
 });
 test("product list has no row actions, product detail has restock and activity history",async()=>{
  const u=userEvent.setup();await open(u);await screen.findByText("DS-FIRST");
@@ -133,3 +148,51 @@ test("new category has no reason; existing category edit requires one",async()=>
 function stubFetch(fn){vi.stubGlobal("fetch",vi.fn((url,...args)=>fn(String(url).replace("https://example.supabase.co/functions/v1/dosely-api",""),...args)));}
 
 vi.mock("@supabase/supabase-js",()=>({createClient:()=>({auth:{getSession:async()=>({data:{session:{access_token:"synthetic-token-only-for-tests"}},error:null}),signOut:async()=>({error:null}),signInWithPassword:async()=>({error:null})}})}));
+
+test("owner sets the fixed markup once, subsequent new item uses it automatically; manual selling price still available",async()=>{
+ data={...data,preferences:{default_markup_bps:null,version:0}};
+ const u=userEvent.setup();await open(u);
+ await u.click(screen.getByRole("button",{name:"Set default markup",exact:true}));
+ await u.type(editor().getByLabelText("Default profit markup on cost (%)"),"35");
+ expect(editor().queryByLabelText("Reason for change")).toBeNull();
+ await u.click(editor().getByRole("button",{name:"Save pricing default"}));
+ await screen.findByText("Default markup saved. Existing prices are unchanged.");
+ expect(calls.find(c=>c.url==="/api/catalogue/preferences").body).toEqual({defaultMarkup:"35",version:0});
+ await u.click(screen.getByRole("button",{name:"Add product",exact:true}));
+ const markup=editor().getByLabelText("Profit markup on cost (%)");
+ expect(markup.value).toBe("35.00");expect(markup.readOnly).toBe(true);
+ expect(editor().getByRole("combobox",{name:"Category"}).value).toBe("");
+ await u.type(editor().getByLabelText("Cost price (GHS)"),"25");
+ expect(editor().getByText(/34\.00/)).toBeTruthy();
+ await u.selectOptions(editor().getByLabelText("Pricing method"),"manual");
+ expect(editor().getByLabelText("Manual selling price (GHS)").readOnly).toBe(false);
+ await u.click(editor().getByRole("button",{name:"Close"}));
+ await u.click(screen.getByRole("button",{name:"Default markup: 35.00%",exact:true}));
+ expect(editor().getByLabelText("Reason for change").required).toBe(true);
+});
+test("cloud status does not claim local saves or successful refresh during an outage",async()=>{
+ const u=userEvent.setup();await open(u);
+ expect(screen.queryByText(/Cloud inventory sync not enabled yet/)).toBeNull();
+ catalogueUnavailable=true;
+ await u.click(screen.getByRole("button",{name:"Reload",exact:true}));
+ await screen.findByText(/Cloud inventory unavailable · Showing last confirmed inventory/);
+ expect(screen.queryByText(/Cloud inventory connected/)).toBeNull();
+ expect(screen.getByRole("button",{name:"Add product",exact:true}).disabled).toBe(true);
+ expect(screen.getByText("DS-FIRST")).toBeTruthy();
+ catalogueUnavailable=false;
+ await u.click(screen.getByRole("button",{name:"Reload",exact:true}));
+ await screen.findByText(/Cloud inventory connected/);
+ expect(screen.getByRole("button",{name:"Add product",exact:true}).disabled).toBe(false);
+});
+
+test("a second device's cloud revision reloads inventory and its pricing default",async()=>{
+ const u=userEvent.setup();
+ const v=render(<Catalogue role="owner" liveRevision={1}/>);
+ await screen.findByText(/Cloud inventory connected/);
+ data={...data,preferences:{default_markup_bps:4500,version:2},items:[{...item,available:22,sellable:22}]};
+ v.rerender(<Catalogue role="owner" liveRevision={2}/>);
+ await screen.findByRole("button",{name:"Default markup: 45.00%",exact:true});
+ expect(screen.getByText("22",{exact:true})).toBeTruthy();
+ await u.click(screen.getByRole("button",{name:"Add product",exact:true}));
+ expect(editor().getByLabelText("Profit markup on cost (%)").value).toBe("45.00");
+});

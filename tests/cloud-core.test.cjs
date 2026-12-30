@@ -442,7 +442,7 @@ test("public email verification waits for approval; private invitations grant on
   return {status:r.status,body:await r.json()};
  };
  const release=await handler(new Request(origin+"/functions/v1/dosely-api/api/release"));
- assert.equal(release.status,200);assert.deepEqual(await release.json(),{release:"email-responsive-015",ready:true,schema:{alert_reads:true,enrollment:true,approval_recovery:true,enrollment_status:true}});
+ assert.equal(release.status,200);assert.deepEqual(await release.json(),{release:"inventory-pricing-cloud",ready:true,schema:{alert_reads:true,enrollment:true,approval_recovery:true,enrollment_status:true}});
  const payload=email=>({email,password,fullName:"New Person",phone:"+233201234567"});
  const verification=()=>sent.at(-1).text.match(/https:\/\/dosely\.dev\/#verify=([a-f0-9]{64})/)[1];
  const invite=()=>sent.at(-1).text.match(/https:\/\/dosely\.dev\/#invite=([a-f0-9]{64})/)[1];
@@ -538,4 +538,36 @@ test("public email verification waits for approval; private invitations grant on
  assert.equal(coowner.body.rows.find(x=>x.alert_key===stockRow.alert_key).is_read,false);
  const unread=await ok("owner","POST","alerts/read",{kind:"stock",page:1,key:stockRow.alert_key,read:false});
  assert.equal(unread.rows.find(x=>x.alert_key===stockRow.alert_key).is_read,false);
+});
+
+test("cloud inventory requires an explicit active category, uses the persisted fixed markup, and shares committed data with other authorized accounts",async()=>{
+ const before=await ok("owner","GET","catalogue");
+ assert.equal(before.storage,"cloud");
+ const category=(await ok("owner","POST","catalogue/categories",{name:"Explicit selection test"})).categories.find(c=>c.name==="Explicit selection test");
+ const pref=(await ok("owner","GET","catalogue")).preferences;
+ await reject("manager","PUT","catalogue/preferences",{defaultMarkup:"40",version:pref.version,reason:"Not authorized"},{},403);
+ const updated=await ok("owner","PUT","catalogue/preferences",{defaultMarkup:"35",version:pref.version,reason:"Set standard pricing"});
+ const version=updated.preferences.version;
+ assert.equal((await ok("manager","GET","catalogue")).preferences.default_markup_bps,3500);
+ const oldItem=before.items.find(i=>i.pricing_mode==="auto");
+ assert.equal((await find(oldItem.id)).price_minor,oldItem.price_minor);
+ const details={productName:"Fixed default cloud test",cost:"25",pricingMode:"auto",openingQuantity:2,expiryPolicy:"none",lowStockThreshold:1,markupPreferenceVersion:version};
+ for(const categoryId of ["",null,"not-a-category",undefined]){
+  const r=await req("owner","POST","catalogue/items",{...details,categoryId});
+  assert.equal(r.status,400);assert.match(r.body.message,/Select .*category/);
+ }
+ assert.ok(!(await ok("owner","GET","catalogue")).products.some(p=>p.name===details.productName));
+ await reject("manager","POST","catalogue/items",{...details,categoryId:category.id,markup:"20"},{},409);
+ await reject("manager","POST","catalogue/items",{...details,categoryId:category.id,markupPreferenceVersion:version-1},{},409);
+ const revBefore=(await ok("manager","GET","shared/status")).revision;
+ const saved=await ok("owner","POST","catalogue/items",{...details,categoryId:category.id});
+ const created=saved.items.find(i=>i.product_name===details.productName);
+ assert.equal(created.markup_bps,3500);assert.equal(created.price_minor,3400);
+ const manager=await ok("manager","GET","catalogue");
+ assert.deepEqual(manager.items.find(i=>i.id===created.id),created);
+ assert.ok((await ok("manager","GET","shared/status")).revision>revBefore);
+ const variant=await ok("manager","POST","catalogue/items",{...details,productName:undefined,productId:created.product_id,productVersion:created.product_version,variant:"Large"});
+ assert.equal(variant.items.find(i=>i.product_id===created.product_id&&i.variant==="Large").markup_bps,3500);
+ const manual=await ok("owner","POST","catalogue/items",{...details,categoryId:category.id,productName:"Fixed default manual exception",pricingMode:"manual",manualPrice:"39.50"});
+ assert.equal(manual.items.find(i=>i.product_name==="Fixed default manual exception").price_minor,3950);
 });
