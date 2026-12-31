@@ -38,13 +38,14 @@ function createHandler({driver,auth,origin,mailConfig=mail.config(),send=mail.se
    const query=Object.fromEntries(url.searchParams);
    // Public, read-only release probe: no account data, database URL or secret.
    if(path==="/api/release"&&req.method==="GET"){
-    const release="inventory-pricing-cloud";
+    const release="bulk-restock-016";
     try{
      const schema=await services.txWork(driver,d=>d.prepare(`SELECT
       to_regclass('dosely_data.alert_reads') IS NOT NULL AS alert_reads,
       to_regprocedure('dosely_data.complete_enrollment(uuid)') IS NOT NULL AS enrollment,
       to_regprocedure('dosely_data.reconcile_verified_public_requests(uuid)') IS NOT NULL AS approval_recovery,
-      position('confirmed_at>i.expires_at' in pg_get_functiondef(to_regprocedure('dosely_data.complete_enrollment(uuid)'))) > 0 AS enrollment_status`).get());
+      position('confirmed_at>i.expires_at' in pg_get_functiondef(to_regprocedure('dosely_data.complete_enrollment(uuid)'))) > 0 AS enrollment_status,
+      to_regclass('dosely_data.restock_imports') IS NOT NULL AS bulk_restock`).get());
      const ready=Object.values(schema).every(Boolean);
      return response(ready?200:503,{release,ready,schema});
     }catch{return response(503,{release,ready:false,message:"Database connection or permissions unavailable."});}

@@ -4,7 +4,7 @@ const {randomBytes,createCipheriv,createDecipheriv,pbkdf2Sync,createHash}=requir
 const {CatalogueError}=require("./catalogue.cjs");
 const {txWork}=require("./cloudServices.cjs");
 const fail=(s,m)=>{throw new CatalogueError(s,m)};
-const tables=["workspaces","users","memberships","workspace_settings","catalogue_categories","catalogue_products","catalogue_items","catalogue_preferences","procurement_suppliers","catalogue_batches","catalogue_stock_movements","catalogue_audit","business_sales","business_sale_lines","business_sale_picks","business_expenses","business_refunds","business_cash_counts","procurement_invoices","procurement_lines","procurement_payments","procurement_supplier_events","supplier_spending","workspace_revision","employee_permissions","security_events","expense_request_refs","business_customers","customer_sale_links","catalogue_barcodes","operations_events","email_report_settings"];
+const tables=["workspaces","users","memberships","workspace_settings","catalogue_categories","catalogue_products","catalogue_items","catalogue_preferences","procurement_suppliers","catalogue_batches","catalogue_stock_movements","catalogue_audit","business_sales","business_sale_lines","business_sale_picks","business_expenses","business_refunds","business_cash_counts","procurement_invoices","procurement_lines","procurement_payments","procurement_supplier_events","supplier_spending","workspace_revision","employee_permissions","security_events","expense_request_refs","business_customers","customer_sale_links","catalogue_barcodes","operations_events","email_report_settings","restock_imports"];
 const MAX=8*1024*1024,format="dosely-cloud-v1";
 const digest=s=>createHash("sha256").update(s).digest("hex");
 async function snapshot(d,a=null,now=Date.now()){
@@ -42,6 +42,7 @@ function openBackup(encoded,passOrKey){
  const dec=createDecipheriv("aes-256-gcm",key,Buffer.from(x.iv,"base64"));dec.setAAD(Buffer.from(format));dec.setAuthTag(Buffer.from(x.tag,"base64"));
  const body=Buffer.concat([dec.update(Buffer.from(x.ciphertext,"base64")),dec.final()]).toString("utf8");
  const p=JSON.parse(body);
+ if(p.format===format&&p.tables&&!Object.hasOwn(p.tables,"restock_imports")&&Object.keys(p.tables).sort().join()===tables.filter(t=>t!=="restock_imports").sort().join())p.tables.restock_imports=[];
  if(p.format!==format||Object.keys(p.tables).sort().join()!==tables.slice().sort().join()||!p.workspace?.id)fail(400,"Invalid snapshot.");
  return p;
 }

@@ -5,6 +5,7 @@ const cat=require("./catalogue.cjs"), business=require("./business.cjs"), proc=r
 const {facade}=require("./db.cjs");
 const services=require("./cloudServices.cjs"), backup=require("./cloudBackup.cjs");
 const mail=require("./emailTransport.cjs"), profile=require("./profile.cjs");
+const bulk=require("./restockImport.cjs");
 const {CatalogueError}=cat;
 const fail=(status,message)=>{throw new CatalogueError(status,message);};
 const management=["owner","manager"], all=[...management,"staff"], owner=["owner"];
@@ -13,6 +14,12 @@ function route(method,pattern,roles,fn,status=200){routes.push({method,pattern:n
 const id="([^/]{1,100})";
 route("GET","/api/catalogue/pick-items",all,(d,a,r)=>cat.pickItems(d,a));
 route("POST","/api/catalogue/pick-plan/"+id,all,(d,a,r,x)=>cat.pickPlan(d,a,x,r.body.quantity));
+route("GET","/api/catalogue/restock-imports",management,(d,a,r)=>bulk.list(d,a,r.query));
+route("POST","/api/catalogue/restock-imports",management,(d,a,r)=>bulk.create(d,a,r.body),201);
+route("GET","/api/catalogue/restock-imports/attention",management,(d,a,r)=>bulk.attention(d,a,r.query));
+route("GET","/api/catalogue/restock-imports/"+id,management,async(d,a,r,x)=>({delivery:await bulk.get(d,a,x)}));
+route("PUT","/api/catalogue/restock-imports/"+id+"/rows/"+id,management,(d,a,r,x,y)=>bulk.correct(d,a,x,y,r.body));
+route("POST","/api/catalogue/restock-imports/"+id+"/apply",management,(d,a,r,x)=>bulk.apply(d,a,x,r.body));
 route("GET","/api/catalogue",management,(d,a)=>cat.list(d,a));
 route("GET","/api/catalogue/items/"+id+"/history",management,(d,a,r,x)=>cat.itemHistory(d,a,x));
 route("POST","/api/catalogue/categories",management,(d,a,r)=>cat.category(d,a,r.body),201);

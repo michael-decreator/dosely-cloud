@@ -1,0 +1,57 @@
+import React from "react";
+import {test,expect,vi,afterEach} from "vitest";
+import {render,screen,cleanup,fireEvent,within} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import BulkRestock from "./src/BulkRestock.jsx";
+import {parseRestockCsv,csvText,columns} from "./src/restockCsv";
+import {api} from "./src/api";
+vi.mock("./src/api",()=>({api:vi.fn()}));
+afterEach(()=>{cleanup();vi.clearAllMocks();});
+const input={line_reference:"1",product_name:"Well Baby",category:"Medicines",variant:"150 ml",sku:"DS1",quantity:"4",unit_cost:"20.50",expiry_date:"2099-01-01",supplier:"",shelf_location:""};
+test("Excel BOM, embedded comma, quotes and CRLF parse; malformed headers and rows rejected; export escapes formulas",()=>{
+ const r={...input,product_name:'Well, "Baby"'};
+ expect(parseRestockCsv(csvText([r]))).toEqual([r]);
+ expect(()=>parseRestockCsv("name,quantity\nWell,1")).toThrow(/headers/);
+ expect(()=>parseRestockCsv(columns.join(",")+'\n"broken')).toThrow(/Unclosed/);
+ expect(()=>parseRestockCsv(columns.join(",")+"\n1,2")).toThrow(/wrong number/);
+ expect(csvText([{...input,product_name:"=SUM(A1)"}])).toContain("'=SUM");
+});
+test("saved delivery review exposes attention, suggested matches and confirmation before applying",async()=>{
+ const u=userEvent.setup(),item={id:"i",product_name:"Well Baby",category_name:"Medicines",variant:"150 ml",sku:"DS1",expiry_policy:"dated",available:4,sellable:4};
+ const match={id:"i",product_name:"Well Baby",category:"Medicines",variant:"150 ml",sku:"DS1"},bad={...input,line_reference:"2",product_name:"Baby Well"};
+ const delivery={id:"d",delivery_reference:"INV-1",filename:"restock.csv",version:1,rows:[{id:"r1",line:2,status:"ready",original:input,input,match,issues:[]},{id:"r2",line:3,status:"attention",original:bad,input:bad,match:null,issues:["No exact match"],suggestions:[match]}]};
+ api.mockImplementation(async(path,opts)=>{
+  if(path.includes("?offset"))return {imports:[{id:"d",delivery_reference:"INV-1",filename:"restock.csv",ready:1,attention:1,applied:0,skipped:0}],more:false};
+  if(path.endsWith("/rows/r2"))return {delivery:{...delivery,version:2,rows:[delivery.rows[0],{...delivery.rows[1],match,status:"ready",issues:[]}]}};
+  if(path.endsWith("/apply"))return {delivery:{...delivery,version:3,rows:delivery.rows.map(r=>({...r,status:"applied",issues:[]}))},appliedCount:2};
+  return {delivery};
+ });
+ const onApplied=vi.fn();render(<BulkRestock items={[item]} onApplied={onApplied}/>);
+ await u.click(await screen.findByRole("button",{name:"Review delivery"}));
+ await u.click(screen.getByRole("button",{name:"Needs attention (1)"}));
+ expect(screen.getByText(/Baby Well/)).toBeTruthy();expect(screen.getByText("No exact match")).toBeTruthy();
+ await u.click(screen.getByRole("button",{name:"Resolve"}));
+ await u.click(screen.getByRole("button",{name:/Well Baby · 150 ml/}));
+ await u.type(screen.getByLabelText("Reason for correction / discard"),"Checked packaging");
+ await u.click(screen.getByRole("button",{name:"Save correction"}));
+ await screen.findByRole("button",{name:"Apply 2 ready rows"});
+ expect(api.mock.calls.find(x=>x[0].endsWith("/rows/r2"))[1].body.itemId).toBe("i");
+ await u.click(screen.getByRole("button",{name:"Apply 2 ready rows"}));
+ expect(api.mock.calls.some(x=>x[0].endsWith("/apply"))).toBe(false);
+ await u.click(screen.getByRole("button",{name:"Confirm restock"}));
+ await screen.findByText(/2 receipts recorded/);expect(onApplied).toHaveBeenCalledOnce();
+ expect(api.mock.calls.find(x=>x[0].endsWith("/apply"))[1].body.rowIds).toEqual(["r1","r2"]);
+});
+test("upload sends only parsed rows and opens review without applying inventory",async()=>{
+ const u=userEvent.setup();
+ api.mockImplementation(async(path,opts)=>path.includes("?offset")?{imports:[],more:false}:{delivery:{id:"d",version:1,delivery_reference:"DEL-42",filename:"medicines.csv",rows:[{id:"r",line:2,status:"ready",original:input,input,match:{id:"i",product_name:"Well Baby",category:"Medicines",variant:"150 ml",sku:"DS1"},issues:[]}]},existing:false});
+ render(<BulkRestock items={[]}/>);
+ await u.type(screen.getByLabelText("Delivery / invoice reference"),"DEL-42");
+ const f=new File([csvText([input])],"medicines.csv",{type:"text/csv"});
+ await u.upload(screen.getByLabelText("Medicine CSV file"),f);
+ await u.click(screen.getByRole("button",{name:"Upload & review"}));
+ await screen.findByText("CSV saved for review. No stock has been added yet.");
+ const post=api.mock.calls.find(x=>x[1]?.method==="POST");
+ expect(post[1].body.rows).toEqual([input]);
+ expect(api.mock.calls.some(x=>x[0].endsWith("/apply"))).toBe(false);
+});

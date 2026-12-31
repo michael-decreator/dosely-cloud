@@ -442,7 +442,7 @@ test("public email verification waits for approval; private invitations grant on
   return {status:r.status,body:await r.json()};
  };
  const release=await handler(new Request(origin+"/functions/v1/dosely-api/api/release"));
- assert.equal(release.status,200);assert.deepEqual(await release.json(),{release:"inventory-pricing-cloud",ready:true,schema:{alert_reads:true,enrollment:true,approval_recovery:true,enrollment_status:true}});
+ assert.equal(release.status,200);assert.deepEqual(await release.json(),{release:"bulk-restock-016",ready:true,schema:{alert_reads:true,enrollment:true,approval_recovery:true,enrollment_status:true,bulk_restock:true}});
  const payload=email=>({email,password,fullName:"New Person",phone:"+233201234567"});
  const verification=()=>sent.at(-1).text.match(/https:\/\/dosely\.dev\/#verify=([a-f0-9]{64})/)[1];
  const invite=()=>sent.at(-1).text.match(/https:\/\/dosely\.dev\/#invite=([a-f0-9]{64})/)[1];
@@ -570,4 +570,61 @@ test("cloud inventory requires an explicit active category, uses the persisted f
  assert.equal(variant.items.find(i=>i.product_id===created.product_id&&i.variant==="Large").markup_bps,3500);
  const manual=await ok("owner","POST","catalogue/items",{...details,categoryId:category.id,productName:"Fixed default manual exception",pricingMode:"manual",manualPrice:"39.50"});
  assert.equal(manual.items.find(i=>i.product_name==="Fixed default manual exception").price_minor,3950);
+});
+
+test("bulk restock: exact matches only, persistent attention, duplicate protection, separate batches and authorized audited receipts",async()=>{
+ const well=await item("Well Baby",4,{expiryPolicy:"dated",expiryDate:date(100),variant:"150 ml",pricingMode:"manual",manualPrice:"25"});
+ const otherItem=await item("Bulk Other",2,{expiryPolicy:"none",pricingMode:"manual",manualPrice:"25"});
+ const base="catalogue/restock-imports";
+ const ref="DELIVERY-"+randomUUID();
+ const row=(line,extra={})=>({line_reference:String(line),product_name:well.product_name,category:well.category_name,variant:well.variant,sku:well.sku,quantity:"5",unit_cost:"12.50",expiry_date:date(200),supplier:"",shelf_location:"",...extra});
+ const rows=[row(1),row(2,{expiry_date:date(250)}),row(3,{product_name:"Baby Well",sku:"",quantity:"2"}),row(4),row(5,{quantity:"-3"}),row(6,{product_name:"Not in catalogue",sku:""}),row(7,{product_name:otherItem.product_name,variant:"",sku:otherItem.sku,expiry_date:"",quantity:"3"}),row(8,{category:"Wrong category"}),row(9,{expiry_date:"2025-02-30"}),row(10,{supplier:"Unlisted supplier"})];
+ const body={deliveryReference:ref,filename:"test.csv",rows};
+ const initial=await ok("owner","POST",base,body),d=initial.delivery;
+ assert.deepEqual(d.rows.map(r=>r.status),["ready","ready","attention","attention","attention","attention","ready","attention","attention","attention"]);
+ assert.ok(d.rows[2].suggestions.some(i=>i.id===well.id));
+ assert.equal((await find(well.id)).available,4);
+ await reject("staff","GET",base);await reject("outside","POST",base,body);
+ const manager=(await ok("owner","GET","shared/permissions")).employees.find(x=>x.id===m.manager);
+ await ok("owner","PUT","shared/permissions/"+m.manager,{allowed:manager.allowed.filter(p=>p!=="stock"),reason:"Test restricted stock access",version:manager.version},{},{verifiedOwnerId:u.owner});
+ await reject("manager","GET",base);await reject("manager","GET",base+"/attention");
+ await ok("owner","PUT","shared/permissions/"+m.manager,{allowed:manager.allowed,reason:"Restore stock access",version:manager.version+1},{},{verifiedOwnerId:u.owner});
+ for(const role of ["anon","authenticated","service_role"]){
+  await db.exec("SET ROLE "+role);try{await assert.rejects(()=>db.query("SELECT * FROM dosely_data.restock_imports"),/permission denied/);}finally{await db.exec("RESET ROLE");}
+ }
+ assert.equal((await ok("manager","GET",base+"/"+d.id)).delivery.rows.length,10);
+ assert.equal((await ok("owner","GET",base)).imports.find(x=>x.id===d.id).attention,7);
+ assert.equal((await ok("owner","GET",base+"/attention")).rows.filter(x=>x.delivery_id===d.id).length,7);
+ const same=await ok("owner","POST",base,{...body,deliveryReference:ref.toLowerCase(),rows:rows.slice().reverse()});assert.equal(same.existing,true);assert.equal(same.delivery.id,d.id);
+ await reject("owner","POST",base,{...body,deliveryReference:ref+"-other"}, {},409);
+ const path=base+"/"+d.id+"/apply",ids=d.rows.filter(r=>r.status==="ready").map(r=>r.id);
+ await reject("owner","POST",path,{version:d.version,rowIds:[d.rows[2].id]}, {},409);
+ const applied=await ok("manager","POST",path,{version:d.version,rowIds:ids});assert.equal(applied.appliedCount,3);
+ assert.equal((await find(well.id)).available,14);assert.equal((await find(otherItem.id)).available,5);
+ assert.equal((await find(well.id)).batches.filter(b=>[date(200),date(250)].includes(b.expiry_date)).length,2);
+ assert.equal((await ok("manager","POST",path,{version:d.version,rowIds:ids})).appliedCount,0);
+ assert.equal((await find(well.id)).available,14);
+ const correction=await ok("owner","PUT",base+"/"+d.id+"/rows/"+d.rows[2].id,{version:applied.delivery.version,reason:"Checked actual medicine",itemId:well.id,input:d.rows[2].input});
+ assert.equal(correction.delivery.rows[2].status,"ready");assert.equal(correction.delivery.rows[2].original.product_name,"Baby Well");
+ const second=await ok("owner","POST",path,{version:correction.delivery.version,rowIds:[d.rows[2].id]});assert.equal(second.appliedCount,1);
+ assert.equal((await find(well.id)).available,16);
+ assert.equal(second.delivery.rows[3].status,"attention");
+ const discard=await ok("owner","PUT",base+"/"+d.id+"/rows/"+d.rows[3].id,{version:second.delivery.version,reason:"Duplicate line",discard:true});
+ assert.equal(discard.delivery.rows[3].status,"skipped");
+ await reject("owner","PUT",base+"/"+d.id+"/rows/"+d.rows[0].id,{version:discard.delivery.version,reason:"Change applied",discard:true},{},409);
+ assert.equal((await find(well.id)).available,16);
+ const history=await ok("owner","GET","catalogue/items/"+well.id+"/history");assert.ok(history.events.some(e=>e.reason.includes(ref)));
+ const snapshot=await services.txWork(driver,d=>backup.snapshot(d));assert.ok(JSON.parse(snapshot.body).tables.restock_imports.length);
+});
+test("bulk restock blocks duplicate line references and revalidates changed item identity before committing",async()=>{
+ const i=await item("Bulk Identity",2,{pricingMode:"manual",manualPrice:"25"});
+ const row={line_reference:"1",product_name:i.product_name,category:i.category_name,variant:i.variant,sku:i.sku,quantity:"2",unit_cost:"1",expiry_date:""};
+ const base="catalogue/restock-imports";
+ const bad=(await ok("owner","POST",base,{deliveryReference:randomUUID(),filename:"duplicate.csv",rows:[row,{...row,quantity:"3"}]})).delivery;
+ assert.ok(bad.rows.every(r=>r.status==="attention"));
+ const d=(await ok("owner","POST",base,{deliveryReference:randomUUID(),filename:"changed.csv",rows:[row]})).delivery;
+ // Simulate the existing item being renamed between preview and apply.
+ await db.query("UPDATE dosely_data.catalogue_products SET name='Bulk Renamed' WHERE id=$1",[i.product_id]);
+ const r=await ok("owner","POST",base+"/"+d.id+"/apply",{version:d.version,rowIds:[d.rows[0].id]});
+ assert.equal(r.appliedCount,0);assert.equal(r.delivery.rows[0].status,"attention");assert.equal((await find(i.id)).available,2);
 });

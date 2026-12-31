@@ -31,6 +31,7 @@ function needs(path,method,role){
  }
  if(path.startsWith("/api/catalogue")){
   const p=path.slice("/api/catalogue".length);
+  if(p==="/restock-imports"||p.startsWith("/restock-imports/"))return ["inventory","stock"];
   if(p==="/pick-items"||/^\/pick-plan\/[^/]+$/.test(p))return ["pos"];
   if(/^\/items\/[^/]+\/stock$/.test(p)||/^\/items\/[^/]+\/reconcile$/.test(p))return ["inventory","stock"];
   if(/^\/items\/[^/]+$/.test(p)||p==="/items")return method==="GET"?["inventory"]:["inventory","stock"];
